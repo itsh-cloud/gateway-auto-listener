@@ -4,14 +4,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"strings"
+	"time"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -42,6 +47,7 @@ func main() {
 		validateAllNamespaces      bool
 		trustedNamespacesFlag      string
 		allowedHostnamesAnnotation string
+		holdAfter                  time.Duration
 		showVersion                bool
 	)
 
@@ -54,6 +60,7 @@ func main() {
 	flag.StringVar(&trustedNamespacesFlag, "trusted-namespaces", "", "Comma-separated namespaces whose routes may claim any hostname. Requires --validate-all-namespaces.")
 	flag.StringVar(&validatedNSPrefix, "validated-ns-prefix", "", "Deprecated: use --validate-all-namespaces. Namespace prefix triggering hostname validation; namespaces without it may claim any hostname. Empty disables validation entirely.")
 	flag.StringVar(&allowedHostnamesAnnotation, "allowed-hostnames-annotation", "gateway-auto-listener/allowed-hostnames", "Namespace annotation key for allowed custom hostnames.")
+	flag.DurationVar(&holdAfter, "hold-listeners-after", 0, "Take a route's listener off the Gateway once its cert-manager Certificate has not been valid for this long and its hostname does not resolve to the Gateway (e.g. 336h). 0 disables it.")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit.")
 
 	opts := zap.Options{Development: false}
@@ -72,12 +79,16 @@ func main() {
 		setupLog.Error(err, "invalid hostname validation flags")
 		os.Exit(1)
 	}
+	if holdAfter < 0 {
+		setupLog.Error(errors.New("must not be negative"), "invalid --hold-listeners-after", "value", holdAfter)
+		os.Exit(1)
+	}
 	if validatedNSPrefix != "" {
 		setupLog.Info("--validated-ns-prefix is deprecated: routes in namespaces without the prefix may claim any hostname; use --validate-all-namespaces with --trusted-namespaces",
 			"prefix", validatedNSPrefix)
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	mgrOptions := ctrl.Options{
 		Scheme:                 scheme,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         true,
@@ -85,7 +96,19 @@ func main() {
 		Metrics: metricsserver.Options{
 			BindAddress: metricsAddr,
 		},
-	})
+	}
+	if holdAfter > 0 {
+		// Every Gateway event reconciles every route, and each reads its listeners'
+		// Certificates, so they come from a cache limited to the Gateway's namespace.
+		certificate := &unstructured.Unstructured{}
+		certificate.SetGroupVersionKind(controller.CertificateGVK)
+		mgrOptions.Cache.ByObject = map[client.Object]cache.ByObject{
+			certificate: {Namespaces: map[string]cache.Config{gatewayNamespace: {}}},
+		}
+		mgrOptions.Client.Cache = &client.CacheOptions{Unstructured: true}
+	}
+
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mgrOptions)
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
@@ -102,6 +125,8 @@ func main() {
 		ValidateAllNamespaces:      validateAllNamespaces,
 		TrustedNamespaces:          trustedNamespaces,
 		AllowedHostnamesAnnotation: allowedHostnamesAnnotation,
+		HoldAfter:                  holdAfter,
+		Resolver:                   net.DefaultResolver,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "HTTPRoute")
 		os.Exit(1)

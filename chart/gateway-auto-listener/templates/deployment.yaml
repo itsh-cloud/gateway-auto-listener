@@ -52,6 +52,9 @@ spec:
             - --allowed-domain-suffix={{ .Values.hostnameValidation.domainSuffix }}
             - --allowed-hostnames-annotation={{ .Values.hostnameValidation.hostnamesAnnotation }}
             {{- end }}
+            {{- with .Values.listenerHold.after }}
+            - --hold-listeners-after={{ . }}
+            {{- end }}
             - --metrics-bind-address={{ .Values.metrics.bindAddress }}
             - --health-probe-bind-address=:8081
           ports:

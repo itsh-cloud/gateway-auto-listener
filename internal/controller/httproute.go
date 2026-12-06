@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,6 +50,12 @@ type HTTPRouteReconciler struct {
 	ValidateAllNamespaces      bool
 	TrustedNamespaces          []string
 	AllowedHostnamesAnnotation string
+	// HoldAfter enables listener holds (see holdListeners); zero disables them.
+	HoldAfter time.Duration
+	Resolver  HostResolver
+
+	clock      func() time.Time
+	dnsAnswers sync.Map // hostname -> dnsAnswer
 }
 
 // namespaceValidated reports whether hostnames of routes in namespace must pass validation.
@@ -160,6 +168,9 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
+	if r.HoldAfter > 0 {
+		return ctrl.Result{RequeueAfter: holdRecheckInterval}, nil
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -241,14 +252,15 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	// listener list back: spec.listeners is replaced whole, while annotation removals merge
 	// key by key, so a stale write restores a removed listener without its owner annotation.
 	gwPatch := client.MergeFromWithOptions(gateway.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	held, holdsChanged := r.holdListeners(ctx, httpRoute, &gateway, currentListeners)
 	var newGWListeners []gatewayv1.Listener
 	var removed, added int
 
-	// Pass 1: walk existing listeners. Drop those owned by this route that are no longer desired.
-	// Listeners owned by other routes (or unowned) are preserved unchanged.
+	// Pass 1: walk existing listeners. Drop those owned by this route that are no longer desired
+	// or are held. Listeners owned by other routes (or unowned) are preserved unchanged.
 	for _, l := range gateway.Spec.Listeners {
 		name := string(l.Name)
-		if previousListeners[name] && !currentListeners[name] {
+		if previousListeners[name] && (!currentListeners[name] || held[name]) {
 			log.Info("removing stale listener", "listener", name)
 			removed++
 			continue
@@ -263,6 +275,9 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 			continue // already logged above
 		}
 		listenerName := hostnameToListenerName(string(hostname))
+		if held[listenerName] {
+			continue
+		}
 		if existingListeners[listenerName] {
 			// Listener exists. If owned by another route, leave it alone (cross-tenant safety).
 			// If owned by this route, currentListeners already kept it via Pass 1.
@@ -309,7 +324,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	// we previously owned but no longer desire.
 	annotationsChanged := updateOwnerAnnotations(&gateway, ownerKey, currentListeners, previousListeners)
 
-	if added > 0 || removed > 0 || annotationsChanged {
+	if added > 0 || removed > 0 || annotationsChanged || holdsChanged {
 		gateway.Spec.Listeners = newGWListeners
 		if gateway.Labels == nil {
 			gateway.Labels = make(map[string]string)
@@ -381,6 +396,7 @@ func updateOwnerAnnotations(gw *gatewayv1.Gateway, ownerKey string, currentListe
 		key := ownerAnnotationPrefix + name
 		if existing, present := gw.Annotations[key]; present && existing == ownerKey {
 			delete(gw.Annotations, key)
+			delete(gw.Annotations, heldAnnotationPrefix+name)
 			changed = true
 		}
 	}
@@ -447,9 +463,11 @@ func (r *HTTPRouteReconciler) removeListeners(ctx context.Context, httpRoute *ga
 	// cleaned up too.
 	annotationsRemoved := false
 	for name := range listenersToRemove {
-		if _, present := gateway.Annotations[ownerAnnotationPrefix+name]; present {
-			delete(gateway.Annotations, ownerAnnotationPrefix+name)
-			annotationsRemoved = true
+		for _, key := range []string{ownerAnnotationPrefix + name, heldAnnotationPrefix + name} {
+			if _, present := gateway.Annotations[key]; present {
+				delete(gateway.Annotations, key)
+				annotationsRemoved = true
+			}
 		}
 	}
 

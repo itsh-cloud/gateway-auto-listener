@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **Listener holds.** `--hold-listeners-after` (chart: `listenerHold.after`)
+  takes a route's listener off the Gateway once its certificate has not been
+  valid for that long and its hostname does not resolve to the Gateway.
+  cert-manager then removes the Certificate with its pending Order and
+  Challenge. The listener returns once the hostname resolves to the Gateway or
+  the route changes. Off by default; see
+  [Listener Holds](README.md#listener-holds).
+
 ### Fixed
 
 - A reconcile working from a Gateway read older than the controller's last

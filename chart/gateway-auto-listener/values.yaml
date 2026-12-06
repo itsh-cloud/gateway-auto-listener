@@ -27,6 +27,12 @@ hostnameValidation:
   domainSuffix: ""
   hostnamesAnnotation: "gateway-auto-listener/allowed-hostnames"
 
+# Take a route's listener off the Gateway once its cert-manager Certificate has not been
+# valid for this long and its hostname does not resolve to the Gateway, as a Go duration
+# (e.g. "336h"). Needs cert-manager. Empty disables it.
+listenerHold:
+  after: ""
+
 metrics:
   enabled: true
   bindAddress: ":8080"

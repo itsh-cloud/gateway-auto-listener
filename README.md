@@ -120,6 +120,7 @@ kubectl apply -f https://raw.githubusercontent.com/itsh-cloud/gateway-auto-liste
 | `--validated-ns-prefix` | `""` (disabled) | Deprecated. Namespace prefix triggering hostname validation |
 | `--allowed-domain-suffix` | `""` | Domain suffix for tenant default subdomains |
 | `--allowed-hostnames-annotation` | `gateway-auto-listener/allowed-hostnames` | Namespace annotation key for allowed custom hostnames |
+| `--hold-listeners-after` | `0` (disabled) | Take a listener off the Gateway once its certificate has not been valid for this long and its hostname does not resolve to the Gateway (see [Listener Holds](#listener-holds)) |
 | `--metrics-bind-address` | `:8080` | Metrics endpoint bind address |
 | `--health-probe-bind-address` | `:8081` | Health probe bind address |
 | `--version` | | Print version and exit |
@@ -158,6 +159,21 @@ To migrate:
 
 With the Helm chart, set `hostnameValidation.allNamespaces: true` and `hostnameValidation.trustedNamespaces`.
 
+## Listener Holds
+
+A route keeps its listener after its hostname moves to another server. cert-manager then cannot renew the certificate over HTTP-01, so the Certificate expires and its Order, Challenge and solver route stay pending.
+
+With `--hold-listeners-after` (chart: `listenerHold.after`), the controller takes such a listener off the Gateway once both hold:
+
+- its cert-manager Certificate has not been valid for the configured time: it expired that long ago, or it was never issued and was created that long ago;
+- its hostname does not exist, or resolves only to addresses that are not in the Gateway's `status.addresses`.
+
+A certificate can renew through a proxy in front of the Gateway, so DNS alone never holds a listener, and neither does a failed lookup. Wildcard hostnames are never held.
+
+Without the listener, cert-manager removes the Certificate with its pending Order and Challenge. The route keeps ownership: the Gateway records the hold in a `gateway-auto-listener.itsh.dev/held.<listener>` annotation, and the route gets a `ListenerHeld` warning event. The listener returns once the hostname resolves to the Gateway or the route's spec changes, and the route gets a `ListenerReleased` event. While holds are enabled, every route is rechecked every 15 minutes.
+
+The controller then needs `get`, `list` and `watch` on `certificates.cert-manager.io` in the Gateway's namespace. The chart adds that Role when `listenerHold.after` is set; with the raw manifests, grant it yourself.
+
 ## Uninstall
 
 Before uninstalling, ensure you clean up managed listeners. The controller uses finalizers to remove listeners when HTTPRoutes are deleted. If you remove the controller first, finalizers on existing HTTPRoutes will prevent their deletion.
@@ -180,6 +196,8 @@ kubectl delete -f deploy/manifests.yaml
 **Listener not created**: Check that the HTTPRoute has a `cert-manager.io/cluster-issuer` or `cert-manager.io/issuer` annotation.
 
 **Hostname rejected**: Check the namespace annotation for allowed hostnames and verify the `--trusted-namespaces` (or deprecated `--validated-ns-prefix`) and `--allowed-domain-suffix` flags.
+
+**Listener missing for a hostname**: Look for a `gateway-auto-listener.itsh.dev/held.<listener>` annotation on the Gateway and a `ListenerHeld` event on the route (see [Listener Holds](#listener-holds)).
 
 **Finalizer stuck on HTTPRoute**: The controller must be running to process finalizer removal. If the controller is gone, manually remove the finalizer.
 
