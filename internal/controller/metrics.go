@@ -17,9 +17,9 @@ var heldListenerDesc = prometheus.NewDesc(
 	[]string{"listener", "route"}, nil,
 )
 
-// heldListenersCollector reports the Gateway's held listeners as it scrapes them. Reading
-// the Gateway rather than counting holds makes every replica report the same set, so a
-// change of leader looks like nothing happened.
+// heldListenersCollector reports the Gateway's held listeners when scraped. Reading the
+// Gateway rather than counting holds makes every replica report the same set, so a leader
+// change leaves the series unchanged.
 type heldListenersCollector struct {
 	reader  client.Reader
 	gateway types.NamespacedName
