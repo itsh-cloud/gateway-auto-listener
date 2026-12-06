@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A reconcile working from a Gateway read older than the controller's last
+  write could put a removed listener back without its owner annotation, and
+  nothing removed it after that. Gateway patches now carry the resource
+  version they were built from, so such a write fails and is retried from a
+  fresh read.
+
 ## v0.3.0
 
 ### Security

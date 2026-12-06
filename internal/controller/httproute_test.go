@@ -1566,3 +1566,56 @@ func TestReconcile_RemovedCertAnnotationReleasesFinalizer(t *testing.T) {
 		t.Errorf("expected the owned listener to be released, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
 	}
 }
+
+func hasListener(gw gatewayv1.Gateway, name string) bool {
+	for _, l := range gw.Spec.Listeners {
+		if string(l.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// staleGatewayClient serves a fixed Gateway snapshot, as an informer cache does before it
+// has seen the latest write.
+type staleGatewayClient struct {
+	client.Client
+	gateway *gatewayv1.Gateway
+}
+
+func (c *staleGatewayClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if gw, ok := obj.(*gatewayv1.Gateway); ok {
+		c.gateway.DeepCopyInto(gw)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// A reconcile working from a Gateway read taken before another reconcile removed a
+// listener must not write that listener back. Without the lock its patch restores the
+// listener with no owner annotation, and nothing removes it after that.
+func TestReconcile_StaleGatewayReadCannotRestoreRemovedListener(t *testing.T) {
+	web := certRoute("apps", "web", "new.shop.org")
+	web.Finalizers = []string{finalizerName}
+	other := certRoute("apps", "other", "other.shop.org")
+	other.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("old.shop.org", "apps/web"), web, other)
+	stale := getGateway(t, r)
+
+	reconcileTwice(t, r, "apps", "web")
+	if gw := getGateway(t, r); hasListener(gw, "https-old-shop-org") {
+		t.Fatalf("expected the dropped hostname's listener to be removed, got %v", gw.Spec.Listeners)
+	}
+
+	fresh := r.Client
+	r.Client = &staleGatewayClient{Client: fresh, gateway: &stale}
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "other"}})
+	if !apierrors.IsConflict(err) {
+		t.Errorf("expected the stale patch to be refused with a conflict, got %v", err)
+	}
+
+	r.Client = fresh
+	if gw := getGateway(t, r); hasListener(gw, "https-old-shop-org") {
+		t.Errorf("the stale read wrote the removed listener back: %v, annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}

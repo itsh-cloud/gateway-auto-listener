@@ -237,7 +237,10 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 		}
 	}
 
-	gwPatch := client.MergeFrom(gateway.DeepCopy())
+	// The lock makes a patch built from a stale read fail instead of writing the stale
+	// listener list back: spec.listeners is replaced whole, while annotation removals merge
+	// key by key, so a stale write restores a removed listener without its owner annotation.
+	gwPatch := client.MergeFromWithOptions(gateway.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	var newGWListeners []gatewayv1.Listener
 	var removed, added int
 
@@ -428,7 +431,7 @@ func (r *HTTPRouteReconciler) removeListeners(ctx context.Context, httpRoute *ga
 		return nil
 	}
 
-	patch := client.MergeFrom(gateway.DeepCopy())
+	patch := client.MergeFromWithOptions(gateway.DeepCopy(), client.MergeFromWithOptimisticLock{})
 
 	var newListeners []gatewayv1.Listener
 	for _, l := range gateway.Spec.Listeners {
