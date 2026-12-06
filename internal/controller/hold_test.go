@@ -743,3 +743,14 @@ func TestHeldListenersCollector(t *testing.T) {
 		t.Errorf("got labels %v", labels)
 	}
 }
+
+func TestHeldListenersCollector_MissingGatewayKeepsTheScrapeWorking(t *testing.T) {
+	reader := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(&heldListenersCollector{reader: reader, gateway: types.NamespacedName{Namespace: "nginx-gateway", Name: "default"}})
+
+	families, err := registry.Gather()
+	if err != nil || len(families) != 0 {
+		t.Errorf("expected an empty, successful gather, got %v, err %v", families, err)
+	}
+}

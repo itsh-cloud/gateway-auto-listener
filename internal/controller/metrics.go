@@ -32,9 +32,10 @@ func (c *heldListenersCollector) Describe(ch chan<- *prometheus.Desc) {
 func (c *heldListenersCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// An unreadable Gateway reports no series rather than an error: an error fails the
+	// whole scrape, every other controller metric with it.
 	var gw gatewayv1.Gateway
 	if err := c.reader.Get(ctx, c.gateway, &gw); err != nil {
-		ch <- prometheus.NewInvalidMetric(heldListenerDesc, err)
 		return
 	}
 	for key := range gw.Annotations {
