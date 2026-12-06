@@ -17,8 +17,8 @@
 
 ### Changed
 
-- A route no longer creates a listener under a name another route owns when
-  that listener is missing from the Gateway, as a held listener is.
+- A route no longer creates a listener under a name another route owns while
+  that listener is missing from the Gateway, for example because it is held.
 - The controller refuses to start with an empty `--gateway-name` or
   `--gateway-namespace`, and a reconcile that takes longer than a minute is
   cancelled and retried.
