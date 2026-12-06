@@ -16,10 +16,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -37,6 +39,8 @@ const (
 	// Replaces the route-local managed-hostnames annotation, which was tenant-writable
 	// and could be exploited to drive cross-tenant listener deletion or rewriting.
 	ownerAnnotationPrefix = "gateway-auto-listener.itsh.dev/owner."
+
+	reconcileTimeout = time.Minute
 )
 
 type HTTPRouteReconciler struct {
@@ -54,8 +58,9 @@ type HTTPRouteReconciler struct {
 	HoldAfter time.Duration
 	Resolver  HostResolver
 
-	clock      func() time.Time
-	dnsAnswers sync.Map // hostname -> dnsAnswer
+	clock   func() time.Time
+	dnsOnce sync.Once
+	dns     *dnsCache
 }
 
 // namespaceValidated reports whether hostnames of routes in namespace must pass validation.
@@ -194,6 +199,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 
 	// Build set of currently-desired listener names (only validated hostnames).
 	currentListeners := make(map[string]bool)
+	claimed := make(map[string]string) // listener name -> the validated hostname behind it
 	for _, hostname := range httpRoute.Spec.Hostnames {
 		if err := r.validateHostname(ctx, string(hostname), httpRoute.Namespace); err != nil {
 			log.Error(err, "hostname validation failed", "hostname", hostname)
@@ -201,7 +207,11 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 				"hostname %s not allowed for namespace %s", string(hostname), httpRoute.Namespace)
 			continue
 		}
-		currentListeners[hostnameToListenerName(string(hostname))] = true
+		name := hostnameToListenerName(string(hostname))
+		currentListeners[name] = true
+		if _, ok := claimed[name]; !ok {
+			claimed[name] = string(hostname)
+		}
 	}
 
 	// previousListeners are ones the Gateway records as owned by THIS route via its annotations.
@@ -252,7 +262,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	// listener list back: spec.listeners is replaced whole, while annotation removals merge
 	// key by key, so a stale write restores a removed listener without its owner annotation.
 	gwPatch := client.MergeFromWithOptions(gateway.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	held, holdsChanged := r.holdListeners(ctx, httpRoute, &gateway, currentListeners)
+	held, holdsChanged, events := r.holdListeners(ctx, httpRoute, &gateway, claimed)
 	var newGWListeners []gatewayv1.Listener
 	var removed, added int
 
@@ -276,6 +286,12 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 		}
 		listenerName := hostnameToListenerName(string(hostname))
 		if held[listenerName] {
+			continue
+		}
+		// A name another route owns stays with that route even while its listener is off the
+		// Gateway, as a held one is: recreating it here would fight the owner's removal on
+		// every reconcile, and the owner would later keep this route's listener as its own.
+		if owner, owned := gateway.Annotations[ownerAnnotationPrefix+listenerName]; owned && owner != ownerKey {
 			continue
 		}
 		if existingListeners[listenerName] {
@@ -333,6 +349,9 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 		if err := r.Patch(ctx, &gateway, gwPatch); err != nil {
 			return fmt.Errorf("failed to patch gateway: %w", err)
 		}
+	}
+	for _, e := range events {
+		r.Recorder.Eventf(httpRoute, nil, e.eventtype, e.reason, e.action, "%s", e.note)
 	}
 
 	// Strip the legacy managed-hostnames annotation off the route once we've migrated.
@@ -498,7 +517,18 @@ func hostnameToSecretName(hostname string) string {
 }
 
 func (r *HTTPRouteReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.HoldAfter > 0 {
+		if err := metrics.Registry.Register(&heldListenersCollector{
+			reader:  mgr.GetCache(),
+			gateway: types.NamespacedName{Namespace: r.GatewayNamespace, Name: r.GatewayName},
+		}); err != nil {
+			return err
+		}
+	}
 	return ctrl.NewControllerManagedBy(mgr).
+		// The controller has one worker, so a reconcile that hangs (a cache read whose
+		// informer never syncs) would stop every route; this turns it into an error.
+		WithOptions(crcontroller.Options{ReconciliationTimeout: reconcileTimeout}).
 		For(&gatewayv1.HTTPRoute{}).
 		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.gatewayToHTTPRoutes)).
 		Watches(&corev1.Namespace{},

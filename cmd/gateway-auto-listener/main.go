@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,11 +10,13 @@ import (
 	"strings"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -79,6 +82,10 @@ func main() {
 		setupLog.Error(err, "invalid hostname validation flags")
 		os.Exit(1)
 	}
+	if gatewayName == "" || gatewayNamespace == "" {
+		setupLog.Error(errors.New("must not be empty"), "invalid --gateway-name or --gateway-namespace")
+		os.Exit(1)
+	}
 	if holdAfter < 0 {
 		setupLog.Error(errors.New("must not be negative"), "invalid --hold-listeners-after", "value", holdAfter)
 		os.Exit(1)
@@ -112,6 +119,12 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
+	}
+	if holdAfter > 0 {
+		if err := checkCertificateAccess(mgr.GetConfig(), gatewayNamespace); err != nil {
+			setupLog.Error(err, "--hold-listeners-after needs list and watch on certificates.cert-manager.io in the Gateway's namespace")
+			os.Exit(1)
+		}
 	}
 
 	if err = (&controller.HTTPRouteReconciler{
@@ -170,4 +183,35 @@ func parseNamespaceValidation(validateAll bool, trusted, prefix string) ([]strin
 		return nil, errors.New("--trusted-namespaces requires --validate-all-namespaces")
 	}
 	return names, nil
+}
+
+// checkCertificateAccess fails fast when listener holds cannot read Certificates: a cache
+// read whose informer cannot list or watch waits for the reconcile timeout, on every route.
+func checkCertificateAccess(cfg *rest.Config, namespace string) error {
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(controller.CertificateGVK.GroupVersion().WithKind("CertificateList"))
+	if err := c.List(ctx, list, client.InNamespace(namespace), client.Limit(1)); err != nil {
+		return fmt.Errorf("list certificates in %s: %w", namespace, err)
+	}
+	review := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+		ResourceAttributes: &authorizationv1.ResourceAttributes{
+			Namespace: namespace,
+			Verb:      "watch",
+			Group:     controller.CertificateGVK.Group,
+			Resource:  "certificates",
+		},
+	}}
+	if err := c.Create(ctx, review); err != nil {
+		return fmt.Errorf("check watch access: %w", err)
+	}
+	if !review.Status.Allowed {
+		return fmt.Errorf("not allowed to watch certificates in %s", namespace)
+	}
+	return nil
 }

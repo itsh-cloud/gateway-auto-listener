@@ -170,9 +170,13 @@ With `--hold-listeners-after` (chart: `listenerHold.after`), the controller take
 
 A certificate can renew through a proxy in front of the Gateway, so DNS alone never holds a listener, and neither does a failed lookup. Wildcard hostnames are never held.
 
-Without the listener, cert-manager removes the Certificate with its pending Order and Challenge. The route keeps ownership: the Gateway records the hold in a `gateway-auto-listener.itsh.dev/held.<listener>` annotation, and the route gets a `ListenerHeld` warning event. The listener returns once the hostname resolves to the Gateway, the route's spec changes or holds are turned off, and the route gets a `ListenerReleased` event. While holds are enabled, every route is rechecked every 15 minutes.
+Without the listener, cert-manager removes the Certificate with its pending Order and Challenge. The route keeps ownership: the Gateway records the hold in a `gateway-auto-listener.itsh.dev/held.<listener>` annotation, and the route gets a `ListenerHeld` warning event. The listener returns once the hostname resolves to the Gateway, the route's spec changes or holds are turned off, and the route gets a `ListenerReleased` event. While a listener is held, its name stays with its route: another route naming the same hostname does not get a listener for it.
 
-The controller then needs `get`, `list` and `watch` on `certificates.cert-manager.io` in the Gateway's namespace. The chart adds that Role when `listenerHold.after` is set; with the raw manifests, grant it yourself.
+Hostnames are resolved in the background, a few at a time, so a slow name server never holds up the controller. While holds are enabled, every route is rechecked every 15 minutes; a hold or release takes effect on the first recheck after the answer arrives. Answers are kept for 5 minutes, failed lookups for 30.
+
+Each held listener is exported as `gateway_auto_listener_held_listener{listener, route}` with the value 1, read from the Gateway when scraped, so every replica reports the same set. A proxy that accepts an expired origin certificate keeps a site up after its renewals stop, until the hold takes it down: alerting on a new series of this metric shows each hold as it happens.
+
+The controller then needs `get`, `list` and `watch` on `certificates.cert-manager.io` in the Gateway's namespace, and it exits at startup if it cannot list and watch them there. The chart adds that Role when `listenerHold.after` is set; with the raw manifests, grant it yourself.
 
 ## Uninstall
 

@@ -5,6 +5,9 @@ metadata:
   name: {{ include "gateway-auto-listener.fullname" . }}
   labels:
     {{- include "gateway-auto-listener.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   selector:
     matchLabels:

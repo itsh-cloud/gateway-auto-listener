@@ -9,8 +9,19 @@
   valid for that long and its hostname does not resolve to the Gateway.
   cert-manager then removes the Certificate with its pending Order and
   Challenge. The listener returns once the hostname resolves to the Gateway or
-  the route changes. Off by default; see
+  the route changes. Each held listener is exported as
+  `gateway_auto_listener_held_listener`. Off by default; see
   [Listener Holds](README.md#listener-holds).
+- `metrics.serviceMonitor.labels` adds labels to the chart's ServiceMonitor,
+  such as the ones a Prometheus `serviceMonitorSelector` matches on.
+
+### Changed
+
+- A route no longer creates a listener under a name another route owns when
+  that listener is missing from the Gateway. The owner recreates it.
+- The controller refuses to start with an empty `--gateway-name` or
+  `--gateway-namespace`, and a reconcile that takes longer than a minute is
+  cancelled and retried.
 
 ### Fixed
 

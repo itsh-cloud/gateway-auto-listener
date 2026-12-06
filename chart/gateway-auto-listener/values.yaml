@@ -39,6 +39,8 @@ metrics:
   serviceMonitor:
     enabled: false
     interval: 30s
+    # Extra labels, e.g. the ones a Prometheus serviceMonitorSelector matches on.
+    labels: {}
 
 resources:
   limits:
