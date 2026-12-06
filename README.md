@@ -170,7 +170,7 @@ With `--hold-listeners-after` (chart: `listenerHold.after`), the controller take
 
 A certificate can renew through a proxy in front of the Gateway, so DNS alone never holds a listener, and neither does a failed lookup. Wildcard hostnames are never held.
 
-Without the listener, cert-manager removes the Certificate with its pending Order and Challenge. The route keeps ownership: the Gateway records the hold in a `gateway-auto-listener.itsh.dev/held.<listener>` annotation, and the route gets a `ListenerHeld` warning event. The listener returns once the hostname resolves to the Gateway or the route's spec changes, and the route gets a `ListenerReleased` event. While holds are enabled, every route is rechecked every 15 minutes.
+Without the listener, cert-manager removes the Certificate with its pending Order and Challenge. The route keeps ownership: the Gateway records the hold in a `gateway-auto-listener.itsh.dev/held.<listener>` annotation, and the route gets a `ListenerHeld` warning event. The listener returns once the hostname resolves to the Gateway, the route's spec changes or holds are turned off, and the route gets a `ListenerReleased` event. While holds are enabled, every route is rechecked every 15 minutes.
 
 The controller then needs `get`, `list` and `watch` on `certificates.cert-manager.io` in the Gateway's namespace. The chart adds that Role when `listenerHold.after` is set; with the raw manifests, grant it yourself.
 
