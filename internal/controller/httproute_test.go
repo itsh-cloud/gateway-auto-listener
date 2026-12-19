@@ -1851,10 +1851,10 @@ func assertReleased(t *testing.T, r *HTTPRouteReconciler, namespace, name string
 }
 
 func TestReconcile_DroppedParentRefReleasesListener(t *testing.T) {
-	route := certRoute("apps", "web", "app.example.org")
+	route := certRoute("apps", "web", "app.web.example.org")
 	route.Finalizers = []string{finalizerName}
 	route.Spec.ParentRefs = []gatewayv1.ParentReference{{Name: "other-gateway"}}
-	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), route)
+	r := newReconciler(ownedListenerGateway("app.web.example.org", "apps/web"), route)
 
 	reconcileRoute(t, r, "apps", "web")
 
@@ -1863,9 +1863,9 @@ func TestReconcile_DroppedParentRefReleasesListener(t *testing.T) {
 
 // Whoever may patch a route can drop the finalizer together with the cert annotation.
 func TestReconcile_FinalizerAndCertAnnotationRemovedTogetherReleaseListener(t *testing.T) {
-	route := certRoute("apps", "web", "app.example.org")
+	route := certRoute("apps", "web", "app.web.example.org")
 	route.Annotations = nil
-	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), route)
+	r := newReconciler(ownedListenerGateway("app.web.example.org", "apps/web"), route)
 
 	reconcileRoute(t, r, "apps", "web")
 
@@ -1873,28 +1873,28 @@ func TestReconcile_FinalizerAndCertAnnotationRemovedTogetherReleaseListener(t *t
 }
 
 func TestReconcile_UnmanagedRouteLeavesOtherListenersAlone(t *testing.T) {
-	web := certRoute("apps", "web", "app.example.org")
+	web := certRoute("apps", "web", "app.web.example.org")
 	web.Finalizers = []string{finalizerName}
-	other := certRoute("apps", "other", "app.example.org")
+	other := certRoute("apps", "other", "app.web.example.org")
 	other.Annotations = nil
-	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), web, other)
+	r := newReconciler(ownedListenerGateway("app.web.example.org", "apps/web"), web, other)
 
 	reconcileRoute(t, r, "apps", "other")
 
 	gw := getGateway(t, r)
-	if !hasListener(gw, "https-app-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-example-org"] != "apps/web" {
+	if !hasListener(gw, "https-app-web-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-web-example-org"] != "apps/web" {
 		t.Errorf("expected the managed route's listener untouched, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
 	}
 }
 
 // The owner's listener is held, so the Gateway shows no hostname for the name.
 func TestReconcile_NameOwnedByAnotherRouteIsReportedWhileItsListenerIsHeld(t *testing.T) {
-	gateway := ownedListenerGateway("app.example.org", "apps/web")
+	gateway := ownedListenerGateway("app.web.example.org", "apps/web")
 	gateway.Spec.Listeners = nil
-	gateway.Annotations[heldAnnotationPrefix+"https-app-example-org"] = "uid/1"
-	shop := certRoute("other", "shop", "app.example.org")
+	gateway.Annotations[heldAnnotationPrefix+"https-app-web-example-org"] = "uid/1"
+	shop := certRoute("other", "shop", "app.web.example.org")
 	shop.Finalizers = []string{finalizerName}
-	r := newReconciler(gateway, certRoute("apps", "web", "app.example.org"), shop)
+	r := newReconciler(gateway, certRoute("apps", "web", "app.web.example.org"), shop)
 
 	reconcileRoute(t, r, "other", "shop")
 
@@ -1912,10 +1912,10 @@ func TestReconcile_NameOwnedByAnotherRouteIsReportedWhileItsListenerIsHeld(t *te
 // A hostname added ahead of one the route's listener already serves must not move the
 // listener: its shared Secret would be reissued for the new hostname.
 func TestReconcile_OwnListenerKeepsItsHostnameWhenALookalikeIsListedFirst(t *testing.T) {
-	route := certRoute("apps", "web", "app.example.org")
-	route.Spec.Hostnames = append(route.Spec.Hostnames, "app-example.org")
+	route := certRoute("apps", "web", "app.web.example.org")
+	route.Spec.Hostnames = append(route.Spec.Hostnames, "app-web.example.org")
 	route.Finalizers = []string{finalizerName}
-	gateway := ownedListenerGateway("app-example.org", "apps/web")
+	gateway := ownedListenerGateway("app-web.example.org", "apps/web")
 	want := gateway.Spec.Listeners[0]
 	r := newReconciler(gateway, route)
 
@@ -1923,16 +1923,16 @@ func TestReconcile_OwnListenerKeepsItsHostnameWhenALookalikeIsListedFirst(t *tes
 
 	gw := getGateway(t, r)
 	if len(gw.Spec.Listeners) != 1 || !reflect.DeepEqual(gw.Spec.Listeners[0], want) {
-		t.Errorf("expected the listener for app-example.org unchanged, got %v", gw.Spec.Listeners)
+		t.Errorf("expected the listener for app-web.example.org unchanged, got %v", gw.Spec.Listeners)
 	}
 	found := false
 	for _, e := range drainEvents(r.Recorder.(*fakeEventRecorder)) {
-		if strings.Contains(e, "ListenerNameConflict") && strings.Contains(e, "hostname app.example.org ") {
+		if strings.Contains(e, "ListenerNameConflict") && strings.Contains(e, "hostname app.web.example.org ") {
 			found = true
 		}
 	}
 	if !found {
-		t.Error("expected a ListenerNameConflict event for app.example.org")
+		t.Error("expected a ListenerNameConflict event for app.web.example.org")
 	}
 }
 
@@ -1951,7 +1951,7 @@ func (f failingReader) List(context.Context, client.ObjectList, ...client.ListOp
 func assertOwnedListenerKept(t *testing.T, r *HTTPRouteReconciler) {
 	t.Helper()
 	gw := getGateway(t, r)
-	if !hasListener(gw, "https-app-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-example-org"] != "apps/web" {
+	if !hasListener(gw, "https-app-web-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-web-example-org"] != "apps/web" {
 		t.Errorf("expected apps/web to keep its listener, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
 	}
 }
@@ -1967,7 +1967,7 @@ func TestReconcile_FailedLiveReadNeverReclaims(t *testing.T) {
 		t.Run(string(apierrors.ReasonForError(err)), func(t *testing.T) {
 			api := certRoute("apps", "api", "api.example.org")
 			api.Finalizers = []string{finalizerName}
-			r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), certRoute("apps", "web", "app.example.org"), api)
+			r := newReconciler(ownedListenerGateway("app.web.example.org", "apps/web"), certRoute("apps", "web", "app.web.example.org"), api)
 			r.APIReader = failingReader{err: err}
 			r.Client = &laggingRouteCache{Client: r.Client, missing: webKey}
 
@@ -1980,13 +1980,13 @@ func TestReconcile_FailedLiveReadNeverReclaims(t *testing.T) {
 }
 
 func TestReconcile_OwnerBeingDeletedIsNotReclaimed(t *testing.T) {
-	web := certRoute("apps", "web", "app.example.org")
+	web := certRoute("apps", "web", "app.web.example.org")
 	deleting := metav1.NewTime(time.Now())
 	web.DeletionTimestamp = &deleting
 	web.Finalizers = []string{"example.org/pending"}
 	api := certRoute("apps", "api", "api.example.org")
 	api.Finalizers = []string{finalizerName}
-	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), web, api)
+	r := newReconciler(ownedListenerGateway("app.web.example.org", "apps/web"), web, api)
 
 	reconcileTwice(t, r, "apps", "api")
 
@@ -1996,12 +1996,12 @@ func TestReconcile_OwnerBeingDeletedIsNotReclaimed(t *testing.T) {
 // Ownership is recorded by namespace and name, so a route recreated under the same name
 // is the owner.
 func TestReconcile_RouteRecreatedUnderTheSameNameIsNotReclaimed(t *testing.T) {
-	web := certRoute("apps", "web", "app.example.org")
+	web := certRoute("apps", "web", "app.web.example.org")
 	web.UID = "recreated-uid"
 	web.Finalizers = []string{finalizerName}
 	api := certRoute("apps", "api", "api.example.org")
 	api.Finalizers = []string{finalizerName}
-	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), web, api)
+	r := newReconciler(ownedListenerGateway("app.web.example.org", "apps/web"), web, api)
 
 	reconcileTwice(t, r, "apps", "api")
 	reconcileRoute(t, r, "apps", "web")
@@ -2012,12 +2012,12 @@ func TestReconcile_RouteRecreatedUnderTheSameNameIsNotReclaimed(t *testing.T) {
 func TestReconcile_MalformedOwnerIsNotReclaimed(t *testing.T) {
 	api := certRoute("apps", "api", "api.example.org")
 	api.Finalizers = []string{finalizerName}
-	r := newReconciler(ownedListenerGateway("app.example.org", "no-slash"), api)
+	r := newReconciler(ownedListenerGateway("app.web.example.org", "no-slash"), api)
 
 	reconcileTwice(t, r, "apps", "api")
 
 	gw := getGateway(t, r)
-	if !hasListener(gw, "https-app-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-example-org"] != "no-slash" {
+	if !hasListener(gw, "https-app-web-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-web-example-org"] != "no-slash" {
 		t.Errorf("expected the listener with a malformed owner untouched, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
 	}
 }
