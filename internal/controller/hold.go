@@ -149,6 +149,7 @@ func (r *HTTPRouteReconciler) holdListeners(ctx context.Context, route *gatewayv
 	slices.Sort(names)
 	for _, name := range names {
 		hostname := claimed[name]
+		// Holds act only on names the Gateway records as this route's; an adopted name waits for its owner annotation.
 		if gw.Annotations[ownerAnnotationPrefix+name] != ownerKey {
 			continue
 		}
