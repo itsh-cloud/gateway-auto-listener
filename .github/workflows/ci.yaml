@@ -7,13 +7,15 @@ on:
   pull_request:
     branches: [main]
 
-permissions:
-  contents: write
-  packages: write
+# Each job grants its own token permissions. Lint and test run on pull requests and
+# execute module code and unpinned tools, so they get read access only.
+permissions: {}
 
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -45,6 +47,9 @@ jobs:
     needs: lint-and-test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         include:
@@ -99,6 +104,10 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # contents: write creates the GitHub release.
+    permissions:
+      contents: write
+      packages: write
     steps:
       - name: Download digests
         uses: actions/download-artifact@v8
