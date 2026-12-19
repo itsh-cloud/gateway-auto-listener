@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1786,5 +1787,51 @@ func TestReconcile_ListenerOfAnExistingRouteIsNeverReclaimed(t *testing.T) {
 	gw := getGateway(t, r)
 	if !hasListener(gw, "https-app-shop-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"] != "apps/web" {
 		t.Errorf("expected the existing route to keep its listener, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}
+
+// legacyClaimRoute is a route in a validated namespace that names listener in the legacy
+// managed-hostnames annotation and lists no hostname of its own.
+func legacyClaimRoute(listener string) *gatewayv1.HTTPRoute {
+	route := certRoute("tenant-attacker", "claim", "")
+	route.Spec.Hostnames = nil
+	route.Finalizers = []string{finalizerName}
+	route.Annotations[managedHostnamesAnnotation] = listener
+	return route
+}
+
+// A listener without a hostname has nothing to validate, and the shared HTTP listener
+// is one: a legacy entry naming it must not remove it.
+func TestReconcile_LegacyAnnotationCannotRemoveAListenerWithoutHostname(t *testing.T) {
+	gateway := emptyGateway()
+	gateway.Spec.Listeners = []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}}
+	want := gateway.Spec.Listeners[0]
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-attacker"}}
+	r := newReconciler(gateway, ns, legacyClaimRoute("http"))
+
+	reconcileTwice(t, r, "tenant-attacker", "claim")
+
+	gw := getGateway(t, r)
+	if len(gw.Spec.Listeners) != 1 || !reflect.DeepEqual(gw.Spec.Listeners[0], want) {
+		t.Errorf("expected the http listener unchanged, got %v", gw.Spec.Listeners)
+	}
+}
+
+func TestReconcile_LegacyAnnotationNamingNoListenerChangesNothing(t *testing.T) {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-attacker"}}
+	r := newReconciler(emptyGateway(), ns, legacyClaimRoute("https-missing-example-org"))
+	before := getGateway(t, r).ResourceVersion
+
+	reconcileTwice(t, r, "tenant-attacker", "claim")
+
+	if gw := getGateway(t, r); gw.ResourceVersion != before {
+		t.Errorf("expected no Gateway write, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+	var route gatewayv1.HTTPRoute
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: "tenant-attacker", Name: "claim"}, &route); err != nil {
+		t.Fatalf("failed to get route: %v", err)
+	}
+	if _, ok := route.Annotations[managedHostnamesAnnotation]; ok {
+		t.Error("expected the legacy annotation to be stripped")
 	}
 }

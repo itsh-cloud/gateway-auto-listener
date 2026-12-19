@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Security
+
+- **A legacy annotation could remove listeners without a hostname.** An entry
+  in a route's `gateway-auto-listener/managed-hostnames` annotation that named
+  a listener without a hostname, such as a shared HTTP listener on port 80,
+  skipped hostname validation, and the route removed that listener for every
+  route on the Gateway. An entry is now honoured only for an existing listener
+  with a hostname that is unowned or owned by the route, and that hostname
+  must be allowed in the route's namespace. Every other entry is ignored.
+
 ### Fixed
 
 - Listener names replace dots with dashes, so different hostnames such as

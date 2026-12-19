@@ -268,12 +268,18 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 						"listener", name, "current_owner", owner, "claimant", ownerKey)
 					continue
 				}
-				if l, exists := listenerByName[name]; exists && l.Hostname != nil {
-					if err := r.validateHostname(ctx, string(*l.Hostname), httpRoute.Namespace); err != nil {
-						log.Info("ignoring legacy managed-hostnames entry: hostname not allowed for namespace",
-							"listener", name, "hostname", *l.Hostname, "namespace", httpRoute.Namespace, "reason", err)
-						continue
-					}
+				// A listener without a hostname, such as a shared HTTP listener, has nothing
+				// to validate and was never created by this controller.
+				l, exists := listenerByName[name]
+				if !exists || l.Hostname == nil {
+					log.Info("ignoring legacy managed-hostnames entry: no listener with a hostname under that name",
+						"listener", name, "claimant", ownerKey)
+					continue
+				}
+				if err := r.validateHostname(ctx, string(*l.Hostname), httpRoute.Namespace); err != nil {
+					log.Info("ignoring legacy managed-hostnames entry: hostname not allowed for namespace",
+						"listener", name, "hostname", *l.Hostname, "namespace", httpRoute.Namespace, "reason", err)
+					continue
 				}
 				previousListeners[name] = true
 			}
