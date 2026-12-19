@@ -210,9 +210,9 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	}
 
 	// claimed maps each listener name this route may use to the validated hostname behind
-	// it. Different hostnames can share a name (app.shop.org and app-shop.org), so a name
-	// goes to the first of the route's hostnames, and only if no other route owns it and no
-	// listener for another hostname already carries it.
+	// it. Different hostnames can share a name (app.example.org and app-example.org), so a
+	// name goes to the first of the route's hostnames, and only if no other route owns it
+	// and no listener for another hostname already carries it.
 	claimed := make(map[string]string)
 	for _, hostname := range httpRoute.Spec.Hostnames {
 		if err := r.validateHostname(ctx, string(hostname), httpRoute.Namespace); err != nil {

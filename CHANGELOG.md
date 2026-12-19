@@ -5,10 +5,10 @@
 ### Fixed
 
 - Listener names replace dots with dashes, so different hostnames such as
-  `app.shop.org` and `app-shop.org` map to the same listener name. A route no
-  longer takes over an unowned listener that serves another hostname, and a
-  route listing two such hostnames gets one listener instead of a Gateway patch
-  that fails on every retry. The refused hostname gets a `ListenerNameConflict`
+  `app.example.org` and `app-example.org` map to the same listener name. A
+  route no longer takes over an unowned listener that serves another hostname,
+  and a route listing two such hostnames gets one listener instead of a Gateway
+  patch that fails on every retry. The refused hostname gets a `ListenerNameConflict`
   event. A route that switches between two such hostnames has its listener
   recreated for the hostname it now lists.
 - A route deleted after its finalizer was removed left its listener and its
