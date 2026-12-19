@@ -2066,3 +2066,23 @@ func TestReconcile_InstanceForAnotherGatewayLeavesTheFinalizer(t *testing.T) {
 		t.Errorf("expected no write to gateway a, resourceVersion %s -> %s", gwBefore.ResourceVersion, gwAfter.ResourceVersion)
 	}
 }
+
+// Routes splitting one hostname by path in one namespace share the first route's listener.
+func TestReconcile_PathSplitRouteGetsNoConflictEvent(t *testing.T) {
+	web := certRoute("apps", "web", "app.web.example.org")
+	api := certRoute("apps", "api", "app.web.example.org")
+	other := certRoute("other", "shop", "app.web.example.org")
+	r := newReconciler(emptyGateway(), web, api, other)
+	reconcileTwice(t, r, "apps", "web")
+	drainEvents(r.Recorder.(*fakeEventRecorder))
+
+	reconcileTwice(t, r, "apps", "api")
+	if hasEvent(r, "ListenerNameConflict") {
+		t.Error("expected no ListenerNameConflict event for a route the owner's listener admits")
+	}
+
+	reconcileTwice(t, r, "other", "shop")
+	if !hasEvent(r, "ListenerNameConflict") {
+		t.Error("expected a ListenerNameConflict event for a route in a namespace the listener does not admit")
+	}
+}

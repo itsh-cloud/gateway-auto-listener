@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -243,10 +244,13 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 			}
 			taken, why = true, "is already used by this route for "+prev
 		} else {
-			taken, why = listenerNameTaken(&gateway, listenerByName[name], ownerKey, name, hostname)
+			taken, why = r.listenerNameTaken(&gateway, listenerByName[name], ownerKey, httpRoute.Namespace, name, hostname)
 		}
 		if !taken {
 			claimed[name] = hostname
+			continue
+		}
+		if why == "" {
 			continue
 		}
 		log.Info("listener name not available", "hostname", hostname, "listener", name, "reason", why)
@@ -405,18 +409,22 @@ func routeOwnerKey(namespace, name string) string {
 	return namespace + "/" + name
 }
 
-// listenerNameTaken reports whether the listener name for hostname is unavailable to the
-// route ownerKey, and if so why, for the route's event. The owning route is not named:
-// it may sit in a namespace the route's author cannot see.
+// listenerNameTaken reports whether the listener name for hostname is unavailable to a
+// route ownerKey in routeNamespace, and if so why, for the route's event. The owning route is not
+// named: it may sit in a namespace the route's author cannot see. why is empty when
+// another route's listener already serves the hostname to this route, as for a path split
+// across routes, which needs no warning.
 // A name another route owns stays with that route even while its listener is off the
 // Gateway, as a held one is: recreating it would fight the owner's removal on every
 // reconcile, and the owner would later keep this route's listener as its own. An unowned
 // listener is claimed only if it serves the same hostname. The route's own listener is
 // never taken; if it serves another hostname, Pass 1 drops it and Pass 2 recreates it.
-func listenerNameTaken(gw *gatewayv1.Gateway, l *gatewayv1.Listener, ownerKey, name, hostname string) (taken bool, why string) {
+func (r *HTTPRouteReconciler) listenerNameTaken(gw *gatewayv1.Gateway, l *gatewayv1.Listener, ownerKey, routeNamespace, name, hostname string) (taken bool, why string) {
 	switch owner, owned := gw.Annotations[ownerAnnotationPrefix+name]; {
 	case owned && owner == ownerKey:
 		return false, ""
+	case owned && l != nil && servesHostname(l, hostname) && r.listenerAdmits(l, routeNamespace):
+		return true, ""
 	case owned:
 		why = "belongs to another route"
 	case l != nil && !servesHostname(l, hostname):
@@ -432,6 +440,32 @@ func listenerNameTaken(gw *gatewayv1.Gateway, l *gatewayv1.Listener, ownerKey, n
 		why += " for " + string(*l.Hostname)
 	}
 	return true, why
+}
+
+// listenerAdmits reports whether l accepts routes from namespace. A selector is matched
+// against the namespace's name label alone, so one on other labels counts as refusing.
+func (r *HTTPRouteReconciler) listenerAdmits(l *gatewayv1.Listener, namespace string) bool {
+	from := gatewayv1.NamespacesFromSame
+	var selector *metav1.LabelSelector
+	if l.AllowedRoutes != nil && l.AllowedRoutes.Namespaces != nil {
+		if l.AllowedRoutes.Namespaces.From != nil {
+			from = *l.AllowedRoutes.Namespaces.From
+		}
+		selector = l.AllowedRoutes.Namespaces.Selector
+	}
+	switch from {
+	case gatewayv1.NamespacesFromAll:
+		return true
+	case gatewayv1.NamespacesFromSame:
+		return namespace == r.GatewayNamespace
+	case gatewayv1.NamespacesFromSelector:
+		if selector == nil {
+			return false
+		}
+		sel, err := metav1.LabelSelectorAsSelector(selector)
+		return err == nil && sel.Matches(labels.Set{"kubernetes.io/metadata.name": namespace})
+	}
+	return false
 }
 
 // servesHostname reports whether l is the listener for hostname.
