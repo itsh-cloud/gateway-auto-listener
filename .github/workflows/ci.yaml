@@ -8,7 +8,7 @@ on:
     branches: [main]
 
 # Each job grants its own token permissions. Lint and test run on pull requests and
-# execute module code and unpinned tools, so they get read access only.
+# execute module code and third-party tools, so they get read access only.
 permissions: {}
 
 jobs:
@@ -26,7 +26,7 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          version: v2.16.0
 
       - name: go vet
         run: go vet ./...
@@ -36,7 +36,7 @@ jobs:
 
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./...
 
       - name: helm lint
@@ -108,12 +108,17 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Download digests
+      - name: Download amd64 digest
         uses: actions/download-artifact@v8
         with:
+          name: digests-ubuntu-latest
           path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
+
+      - name: Download arm64 digest
+        uses: actions/download-artifact@v8
+        with:
+          name: digests-ubuntu-24.04-arm
+          path: /tmp/digests
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -136,6 +141,13 @@ jobs:
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
+          # The names below are expanded unquoted into the command line.
+          for f in *; do
+            if ! printf '%s' "$f" | grep -Eqx '[0-9a-f]{64}'; then
+              echo "::error::unexpected digest file name: $f" >&2
+              exit 1
+            fi
+          done
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf 'ghcr.io/itsh-cloud/gateway-auto-listener@sha256:%s ' *)
 
