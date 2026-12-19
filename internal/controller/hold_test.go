@@ -346,7 +346,9 @@ func TestHold_WildcardHostnameIsNeverHeld(t *testing.T) {
 func TestHold_ListenerOwnedByAnotherRouteIsNeverHeld(t *testing.T) {
 	gw := holdGateway()
 	gw.Annotations[ownerAnnotationPrefix+holdListener] = "other/site"
-	r, _ := newHoldReconciler(resolvesTo(holdElsewhereIP), []client.Object{gw, holdRoute()}, expiredCertificate(20))
+	site := certRoute("other", "site", holdHostname)
+	site.Finalizers = []string{finalizerName}
+	r, _ := newHoldReconciler(resolvesTo(holdElsewhereIP), []client.Object{gw, holdRoute(), site}, expiredCertificate(20))
 
 	settle(t, r, "apps", "web")
 

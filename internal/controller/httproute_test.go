@@ -1935,3 +1935,89 @@ func TestReconcile_OwnListenerKeepsItsHostnameWhenALookalikeIsListedFirst(t *tes
 		t.Error("expected a ListenerNameConflict event for app.example.org")
 	}
 }
+
+// failingReader fails every read with err, as an API server that refuses or errors does.
+type failingReader struct{ err error }
+
+func (f failingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return f.err
+}
+
+func (f failingReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return f.err
+}
+
+// assertOwnedListenerKept checks that apps/web still has its listener and owner annotation.
+func assertOwnedListenerKept(t *testing.T, r *HTTPRouteReconciler) {
+	t.Helper()
+	gw := getGateway(t, r)
+	if !hasListener(gw, "https-app-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-example-org"] != "apps/web" {
+		t.Errorf("expected apps/web to keep its listener, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}
+
+// Only a live NotFound proves the owner is gone; any other error leaves the listener.
+func TestReconcile_FailedLiveReadNeverReclaims(t *testing.T) {
+	webKey := types.NamespacedName{Namespace: "apps", Name: "web"}
+	gr := gatewayv1.Resource("httproutes")
+	for _, err := range []error{
+		apierrors.NewInternalError(fmt.Errorf("etcd unavailable")),
+		apierrors.NewForbidden(gr, "web", fmt.Errorf("denied")),
+	} {
+		t.Run(string(apierrors.ReasonForError(err)), func(t *testing.T) {
+			api := certRoute("apps", "api", "api.example.org")
+			api.Finalizers = []string{finalizerName}
+			r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), certRoute("apps", "web", "app.example.org"), api)
+			r.APIReader = failingReader{err: err}
+			r.Client = &laggingRouteCache{Client: r.Client, missing: webKey}
+
+			reconcileTwice(t, r, "apps", "api")
+			reconcileRoute(t, r, "apps", "web")
+
+			assertOwnedListenerKept(t, r)
+		})
+	}
+}
+
+func TestReconcile_OwnerBeingDeletedIsNotReclaimed(t *testing.T) {
+	web := certRoute("apps", "web", "app.example.org")
+	deleting := metav1.NewTime(time.Now())
+	web.DeletionTimestamp = &deleting
+	web.Finalizers = []string{"example.org/pending"}
+	api := certRoute("apps", "api", "api.example.org")
+	api.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), web, api)
+
+	reconcileTwice(t, r, "apps", "api")
+
+	assertOwnedListenerKept(t, r)
+}
+
+// Ownership is recorded by namespace and name, so a route recreated under the same name
+// is the owner.
+func TestReconcile_RouteRecreatedUnderTheSameNameIsNotReclaimed(t *testing.T) {
+	web := certRoute("apps", "web", "app.example.org")
+	web.UID = "recreated-uid"
+	web.Finalizers = []string{finalizerName}
+	api := certRoute("apps", "api", "api.example.org")
+	api.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), web, api)
+
+	reconcileTwice(t, r, "apps", "api")
+	reconcileRoute(t, r, "apps", "web")
+
+	assertOwnedListenerKept(t, r)
+}
+
+func TestReconcile_MalformedOwnerIsNotReclaimed(t *testing.T) {
+	api := certRoute("apps", "api", "api.example.org")
+	api.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("app.example.org", "no-slash"), api)
+
+	reconcileTwice(t, r, "apps", "api")
+
+	gw := getGateway(t, r)
+	if !hasListener(gw, "https-app-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-example-org"] != "no-slash" {
+		t.Errorf("expected the listener with a malformed owner untouched, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}
