@@ -1836,7 +1836,7 @@ func TestReconcile_LegacyAnnotationNamingNoListenerChangesNothing(t *testing.T) 
 	}
 }
 
-func assertReleased(t *testing.T, r *HTTPRouteReconciler, namespace, name string) {
+func assertReleased(t *testing.T, r *HTTPRouteReconciler, namespace, name string, finalizerKept bool) {
 	t.Helper()
 	if gw := getGateway(t, r); len(gw.Spec.Listeners) != 0 || len(gw.Annotations) != 0 {
 		t.Errorf("expected the route's listener and owner annotation to be released, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
@@ -1845,8 +1845,8 @@ func assertReleased(t *testing.T, r *HTTPRouteReconciler, namespace, name string
 	if err := r.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, &route); err != nil {
 		t.Fatalf("failed to get route: %v", err)
 	}
-	if controllerutil.ContainsFinalizer(&route, finalizerName) {
-		t.Error("expected the finalizer to be dropped")
+	if controllerutil.ContainsFinalizer(&route, finalizerName) != finalizerKept {
+		t.Errorf("expected finalizer kept %v, got finalizers %v", finalizerKept, route.Finalizers)
 	}
 }
 
@@ -1858,7 +1858,7 @@ func TestReconcile_DroppedParentRefReleasesListener(t *testing.T) {
 
 	reconcileRoute(t, r, "apps", "web")
 
-	assertReleased(t, r, "apps", "web")
+	assertReleased(t, r, "apps", "web", true)
 }
 
 // Whoever may patch a route can drop the finalizer together with the cert annotation.
@@ -1869,7 +1869,7 @@ func TestReconcile_FinalizerAndCertAnnotationRemovedTogetherReleaseListener(t *t
 
 	reconcileRoute(t, r, "apps", "web")
 
-	assertReleased(t, r, "apps", "web")
+	assertReleased(t, r, "apps", "web", false)
 }
 
 func TestReconcile_UnmanagedRouteLeavesOtherListenersAlone(t *testing.T) {
@@ -2019,5 +2019,50 @@ func TestReconcile_MalformedOwnerIsNotReclaimed(t *testing.T) {
 	gw := getGateway(t, r)
 	if !hasListener(gw, "https-app-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-example-org"] != "no-slash" {
 		t.Errorf("expected the listener with a malformed owner untouched, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}
+
+// One instance runs per Gateway and all share the finalizer name, so an instance for
+// another Gateway must leave the finalizer of a route it does not manage alone.
+func TestReconcile_InstanceForAnotherGatewayLeavesTheFinalizer(t *testing.T) {
+	route := certRoute("apps", "web", "app.web.example.org")
+	gatewayNS := gatewayv1.Namespace("nginx-gateway")
+	route.Spec.ParentRefs = []gatewayv1.ParentReference{{Name: "b", Namespace: &gatewayNS}}
+	gwA, gwB := emptyGateway(), emptyGateway()
+	gwA.Name, gwB.Name = "a", "b"
+	a := newReconciler(gwA, gwB, route)
+	a.GatewayName = "a"
+	b := &HTTPRouteReconciler{Client: a.Client, Scheme: a.Scheme, Recorder: newFakeEventRecorder(10), GatewayName: "b", GatewayNamespace: "nginx-gateway"}
+	key := types.NamespacedName{Namespace: "apps", Name: "web"}
+	ctx := context.Background()
+
+	reconcileRoute(t, b, "apps", "web")
+	var before gatewayv1.HTTPRoute
+	if err := a.Get(ctx, key, &before); err != nil {
+		t.Fatalf("failed to get route: %v", err)
+	}
+	if !controllerutil.ContainsFinalizer(&before, finalizerName) {
+		t.Fatalf("expected the instance for b to add its finalizer, got %v", before.Finalizers)
+	}
+	var gwBefore gatewayv1.Gateway
+	if err := a.Get(ctx, types.NamespacedName{Namespace: "nginx-gateway", Name: "a"}, &gwBefore); err != nil {
+		t.Fatalf("failed to get gateway a: %v", err)
+	}
+
+	reconcileRoute(t, a, "apps", "web")
+
+	var after gatewayv1.HTTPRoute
+	if err := a.Get(ctx, key, &after); err != nil {
+		t.Fatalf("failed to get route: %v", err)
+	}
+	if after.ResourceVersion != before.ResourceVersion || !controllerutil.ContainsFinalizer(&after, finalizerName) {
+		t.Errorf("expected the instance for a to leave the route alone, finalizers %v, resourceVersion %s -> %s", after.Finalizers, before.ResourceVersion, after.ResourceVersion)
+	}
+	var gwAfter gatewayv1.Gateway
+	if err := a.Get(ctx, types.NamespacedName{Namespace: "nginx-gateway", Name: "a"}, &gwAfter); err != nil {
+		t.Fatalf("failed to get gateway a: %v", err)
+	}
+	if gwAfter.ResourceVersion != gwBefore.ResourceVersion {
+		t.Errorf("expected no write to gateway a, resourceVersion %s -> %s", gwBefore.ResourceVersion, gwAfter.ResourceVersion)
 	}
 }

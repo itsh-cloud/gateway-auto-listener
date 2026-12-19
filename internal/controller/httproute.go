@@ -150,11 +150,14 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// finalizer is still there: whoever may patch the route can remove the finalizer together
 	// with the annotation, and the route would otherwise keep its listener name for good.
 	// Routes for other Gateways get no listeners, so none are created for them.
-	if !httpRoute.DeletionTimestamp.IsZero() || !r.hasCertAnnotation(&httpRoute) || !r.routeReferencesManagedGateway(&httpRoute) {
+	deleting := !httpRoute.DeletionTimestamp.IsZero() || !r.hasCertAnnotation(&httpRoute)
+	if deleting || !r.routeReferencesManagedGateway(&httpRoute) {
 		if err := r.removeListeners(ctx, r.Client, routeOwnerKey(httpRoute.Namespace, httpRoute.Name)); err != nil {
 			return ctrl.Result{}, err
 		}
-		if controllerutil.ContainsFinalizer(&httpRoute, finalizerName) {
+		// The finalizer name is shared by every instance, one per Gateway: an instance for
+		// another Gateway the route still names would add it back on every update.
+		if deleting && controllerutil.ContainsFinalizer(&httpRoute, finalizerName) {
 			controllerutil.RemoveFinalizer(&httpRoute, finalizerName)
 			if err := r.Update(ctx, &httpRoute); err != nil {
 				return ctrl.Result{}, err
