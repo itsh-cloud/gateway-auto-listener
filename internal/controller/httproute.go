@@ -217,7 +217,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	}
 
 	// claimed maps each listener name this route may use to the validated hostname behind
-	// it. Different hostnames can share a name (app.example.org and app-example.org). A name
+	// it. Different hostnames can share a name (app.web.example.org and app-web.example.org). A name
 	// whose listener this route owns stays with the hostname that listener serves while the
 	// route lists it, whatever the order: moving it would reissue the shared Secret for the
 	// other hostname and end HTTPS for the one being served. Otherwise a name goes to the

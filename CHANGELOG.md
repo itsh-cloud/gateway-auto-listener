@@ -11,12 +11,16 @@
   route on the Gateway. An entry is now honoured only for an existing listener
   with a hostname that is unowned or owned by the route, and that hostname
   must be allowed in the route's namespace. Every other entry is ignored.
+  Affected: v0.4.0 and earlier, where users who may edit HTTPRoutes that
+  reference the managed Gateway are not trusted to change the Gateway itself.
+  Upgrade, and check the Gateway for missing listeners without a hostname: the
+  controller does not recreate them, so restore any from the Gateway manifest.
 
 ### Fixed
 
 - Listener names replace dots with dashes, so different hostnames such as
-  `app.example.org` and `app-example.org` map to the same listener name. A
-  route no longer takes over an unowned listener that serves another hostname,
+  `app.web.example.org` and `app-web.example.org` map to the same listener
+  name. A route no longer takes over an unowned listener that serves another hostname,
   and a route listing two such hostnames gets one listener instead of a Gateway
   patch that fails on every retry. The refused hostname gets a `ListenerNameConflict`
   event. A route that switches between two such hostnames has its listener
