@@ -263,7 +263,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	}
 
 	// previousListeners are ones the Gateway records as owned by THIS route via its annotations.
-	// Authoritative source — never trusts annotations on the (tenant-writable) HTTPRoute.
+	// Authoritative source: never trusts annotations on the (tenant-writable) HTTPRoute.
 	previousListeners := listenersOwnedBy(&gateway, ownerKey)
 
 	// One-shot legacy migration: if the Gateway has no owner annotation for THIS route AND
@@ -273,10 +273,10 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	//   1. The listener must not already be owned by a different route.
 	//   2. The listener's existing hostname must pass validateHostname() for THIS route's
 	//      namespace. During the v0.1.x → v0.2.0 upgrade window, legitimate listeners have
-	//      no owner annotations yet, so check (1) alone is insufficient — without (2) an
+	//      no owner annotations yet, so check (1) alone is insufficient. Without (2) an
 	//      attacker tenant could race in with a forged legacy annotation and claim
-	//      victim.com because no owner exists yet. validateHostname will reject victim.com
-	//      for tenant-attacker namespace.
+	//      victim.example.org because no owner exists yet. validateHostname rejects
+	//      victim.example.org for the attacker's namespace.
 	if len(previousListeners) == 0 {
 		if prev := httpRoute.Annotations[managedHostnamesAnnotation]; prev != "" {
 			for _, name := range strings.Split(prev, ",") {

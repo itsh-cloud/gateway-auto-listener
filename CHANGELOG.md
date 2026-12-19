@@ -36,9 +36,12 @@
   and its listener name: one that dropped its parentRef to the managed Gateway,
   or lost its finalizer and cert annotation in one update. Such a route now
   releases the listeners the Gateway records for it, whether or not it still
-  carries the finalizer.
+  carries the finalizer. A route that only drops the parentRef keeps the
+  finalizer, since an instance for another Gateway may hold it.
 - A route refused a listener name that another route owns gets a
-  `ListenerNameConflict` event saying so, also while that listener is held.
+  `ListenerNameConflict` event saying so, also while that listener is held. A
+  route whose hostname another route's listener already serves to it, as when
+  routes in one namespace split a hostname by path, gets no event.
 
 ## v0.4.0
 
