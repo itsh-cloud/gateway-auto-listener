@@ -20,7 +20,8 @@
   and a route listing two such hostnames gets one listener instead of a Gateway
   patch that fails on every retry. The refused hostname gets a `ListenerNameConflict`
   event. A route that switches between two such hostnames has its listener
-  recreated for the hostname it now lists.
+  recreated for the hostname it now lists, while a route that keeps listing the
+  hostname its listener serves keeps that listener whatever the order.
 - A route deleted after its finalizer was removed left its listener and its
   owner and held annotations on the Gateway, and the listener name stayed taken
   for every other route. The controller now reclaims the listeners of a route

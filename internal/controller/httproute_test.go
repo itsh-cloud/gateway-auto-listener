@@ -1908,3 +1908,30 @@ func TestReconcile_NameOwnedByAnotherRouteIsReportedWhileItsListenerIsHeld(t *te
 		t.Error("expected a ListenerNameConflict event saying the name belongs to another route")
 	}
 }
+
+// A hostname added ahead of one the route's listener already serves must not move the
+// listener: its shared Secret would be reissued for the new hostname.
+func TestReconcile_OwnListenerKeepsItsHostnameWhenALookalikeIsListedFirst(t *testing.T) {
+	route := certRoute("apps", "web", "app.example.org")
+	route.Spec.Hostnames = append(route.Spec.Hostnames, "app-example.org")
+	route.Finalizers = []string{finalizerName}
+	gateway := ownedListenerGateway("app-example.org", "apps/web")
+	want := gateway.Spec.Listeners[0]
+	r := newReconciler(gateway, route)
+
+	reconcileRoute(t, r, "apps", "web")
+
+	gw := getGateway(t, r)
+	if len(gw.Spec.Listeners) != 1 || !reflect.DeepEqual(gw.Spec.Listeners[0], want) {
+		t.Errorf("expected the listener for app-example.org unchanged, got %v", gw.Spec.Listeners)
+	}
+	found := false
+	for _, e := range drainEvents(r.Recorder.(*fakeEventRecorder)) {
+		if strings.Contains(e, "ListenerNameConflict") && strings.Contains(e, "hostname app.example.org ") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("expected a ListenerNameConflict event for app.example.org")
+	}
+}

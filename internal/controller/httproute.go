@@ -205,11 +205,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 		listenerByName[string(gateway.Spec.Listeners[i].Name)] = &gateway.Spec.Listeners[i]
 	}
 
-	// claimed maps each listener name this route may use to the validated hostname behind
-	// it. Different hostnames can share a name (app.example.org and app-example.org), so a
-	// name goes to the first of the route's hostnames, and only if no other route owns it
-	// and no listener for another hostname already carries it.
-	claimed := make(map[string]string)
+	var valid []string
 	for _, hostname := range httpRoute.Spec.Hostnames {
 		if err := r.validateHostname(ctx, string(hostname), httpRoute.Namespace); err != nil {
 			log.Error(err, "hostname validation failed", "hostname", hostname)
@@ -217,24 +213,42 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 				"hostname %s not allowed for namespace %s", string(hostname), httpRoute.Namespace)
 			continue
 		}
-		name := hostnameToListenerName(string(hostname))
+		valid = append(valid, string(hostname))
+	}
+
+	// claimed maps each listener name this route may use to the validated hostname behind
+	// it. Different hostnames can share a name (app.example.org and app-example.org). A name
+	// whose listener this route owns stays with the hostname that listener serves while the
+	// route lists it, whatever the order: moving it would reissue the shared Secret for the
+	// other hostname and end HTTPS for the one being served. Otherwise a name goes to the
+	// first of the route's hostnames, if no other route owns it and no listener for another
+	// hostname already carries it.
+	claimed := make(map[string]string)
+	for _, hostname := range valid {
+		name := hostnameToListenerName(hostname)
+		if l := listenerByName[name]; l != nil && servesHostname(l, hostname) && gateway.Annotations[ownerAnnotationPrefix+name] == ownerKey {
+			claimed[name] = hostname
+		}
+	}
+	for _, hostname := range valid {
+		name := hostnameToListenerName(hostname)
 		var taken bool
 		var why string
 		if prev, ok := claimed[name]; ok {
-			if prev == string(hostname) {
+			if prev == hostname {
 				continue
 			}
 			taken, why = true, "is already used by this route for "+prev
 		} else {
-			taken, why = listenerNameTaken(&gateway, listenerByName[name], ownerKey, name, string(hostname))
+			taken, why = listenerNameTaken(&gateway, listenerByName[name], ownerKey, name, hostname)
 		}
 		if !taken {
-			claimed[name] = string(hostname)
+			claimed[name] = hostname
 			continue
 		}
 		log.Info("listener name not available", "hostname", hostname, "listener", name, "reason", why)
 		r.Recorder.Eventf(httpRoute, nil, corev1.EventTypeWarning, "ListenerNameConflict", "Reject",
-			"hostname %s gets no listener of its own: its listener name %s %s", string(hostname), name, why)
+			"hostname %s gets no listener of its own: its listener name %s %s", hostname, name, why)
 	}
 	currentListeners := make(map[string]bool, len(claimed))
 	for name := range claimed {
