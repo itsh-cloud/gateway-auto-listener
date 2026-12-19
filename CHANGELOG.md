@@ -25,7 +25,15 @@
   owner and held annotations on the Gateway, and the listener name stayed taken
   for every other route. The controller now reclaims the listeners of a route
   that no longer exists, confirmed by a read that bypasses its cache, when the
-  route's deletion is observed and on the reconcile of any other route.
+  route's deletion is observed and on the reconcile of any other route the
+  controller manages.
+- A route that stopped being managed without being deleted kept its listener
+  and its listener name: one that dropped its parentRef to the managed Gateway,
+  or lost its finalizer and cert annotation in one update. Such a route now
+  releases the listeners the Gateway records for it, whether or not it still
+  carries the finalizer.
+- A route refused a listener name that another route owns gets a
+  `ListenerNameConflict` event saying so, also while that listener is held.
 
 ## v0.4.0
 

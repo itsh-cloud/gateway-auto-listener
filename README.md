@@ -205,9 +205,11 @@ kubectl delete -f deploy/manifests.yaml
 
 **`ListenerNameConflict` event**: Listener names replace dots with dashes, so `app.example.org` and `app-example.org` share the name `https-app-example-org`. Only one of them gets a listener: the hostname whose listener is already on the Gateway or whose route claimed the name first, or within one route the hostname listed first.
 
+**Route no longer managed**: A route that drops its parentRef to the managed Gateway or its cert-manager issuer annotation releases its listeners, with or without the finalizer.
+
 **Finalizer stuck on HTTPRoute**: The controller must be running to process finalizer removal. If the controller is gone, manually remove the finalizer.
 
-**Route deleted without its finalizer**: The controller removes the listener and annotations of a route that no longer exists once it sees the deletion, or else on the next reconcile of any other route. A listener whose owner route still exists is never touched.
+**Route deleted without its finalizer**: The controller removes the listener and annotations of a route that no longer exists once it sees the deletion, or else on the next reconcile of any other route the controller manages (one with a cert-manager issuer annotation and a parentRef to the managed Gateway). A listener whose owner route still exists is never touched.
 
 ## License
 

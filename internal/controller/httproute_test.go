@@ -1835,3 +1835,76 @@ func TestReconcile_LegacyAnnotationNamingNoListenerChangesNothing(t *testing.T) 
 		t.Error("expected the legacy annotation to be stripped")
 	}
 }
+
+func assertReleased(t *testing.T, r *HTTPRouteReconciler, namespace, name string) {
+	t.Helper()
+	if gw := getGateway(t, r); len(gw.Spec.Listeners) != 0 || len(gw.Annotations) != 0 {
+		t.Errorf("expected the route's listener and owner annotation to be released, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+	var route gatewayv1.HTTPRoute
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, &route); err != nil {
+		t.Fatalf("failed to get route: %v", err)
+	}
+	if controllerutil.ContainsFinalizer(&route, finalizerName) {
+		t.Error("expected the finalizer to be dropped")
+	}
+}
+
+func TestReconcile_DroppedParentRefReleasesListener(t *testing.T) {
+	route := certRoute("apps", "web", "app.example.org")
+	route.Finalizers = []string{finalizerName}
+	route.Spec.ParentRefs = []gatewayv1.ParentReference{{Name: "other-gateway"}}
+	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), route)
+
+	reconcileRoute(t, r, "apps", "web")
+
+	assertReleased(t, r, "apps", "web")
+}
+
+// Whoever may patch a route can drop the finalizer together with the cert annotation.
+func TestReconcile_FinalizerAndCertAnnotationRemovedTogetherReleaseListener(t *testing.T) {
+	route := certRoute("apps", "web", "app.example.org")
+	route.Annotations = nil
+	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), route)
+
+	reconcileRoute(t, r, "apps", "web")
+
+	assertReleased(t, r, "apps", "web")
+}
+
+func TestReconcile_UnmanagedRouteLeavesOtherListenersAlone(t *testing.T) {
+	web := certRoute("apps", "web", "app.example.org")
+	web.Finalizers = []string{finalizerName}
+	other := certRoute("apps", "other", "app.example.org")
+	other.Annotations = nil
+	r := newReconciler(ownedListenerGateway("app.example.org", "apps/web"), web, other)
+
+	reconcileRoute(t, r, "apps", "other")
+
+	gw := getGateway(t, r)
+	if !hasListener(gw, "https-app-example-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-example-org"] != "apps/web" {
+		t.Errorf("expected the managed route's listener untouched, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}
+
+// The owner's listener is held, so the Gateway shows no hostname for the name.
+func TestReconcile_NameOwnedByAnotherRouteIsReportedWhileItsListenerIsHeld(t *testing.T) {
+	gateway := ownedListenerGateway("app.example.org", "apps/web")
+	gateway.Spec.Listeners = nil
+	gateway.Annotations[heldAnnotationPrefix+"https-app-example-org"] = "uid/1"
+	shop := certRoute("other", "shop", "app.example.org")
+	shop.Finalizers = []string{finalizerName}
+	r := newReconciler(gateway, certRoute("apps", "web", "app.example.org"), shop)
+
+	reconcileRoute(t, r, "other", "shop")
+
+	found := false
+	for _, e := range drainEvents(r.Recorder.(*fakeEventRecorder)) {
+		if strings.Contains(e, "ListenerNameConflict") && strings.Contains(e, "belongs to another route") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("expected a ListenerNameConflict event saying the name belongs to another route")
+	}
+}

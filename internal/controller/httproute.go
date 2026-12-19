@@ -145,25 +145,21 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	// Deletion and a removed cert annotation both end management, ahead of the ParentRefs
-	// check: a route may drop its parentRef or annotation before it is deleted, and its
-	// finalizer would then block deletion forever. removeListeners checks ownership.
-	if !httpRoute.DeletionTimestamp.IsZero() || !r.hasCertAnnotation(&httpRoute) {
+	// Deletion, a removed cert annotation and a dropped parentRef all end management. The
+	// listeners to release are the ones the Gateway records for the route, whether or not the
+	// finalizer is still there: whoever may patch the route can remove the finalizer together
+	// with the annotation, and the route would otherwise keep its listener name for good.
+	// Routes for other Gateways get no listeners, so none are created for them.
+	if !httpRoute.DeletionTimestamp.IsZero() || !r.hasCertAnnotation(&httpRoute) || !r.routeReferencesManagedGateway(&httpRoute) {
+		if err := r.removeListeners(ctx, r.Client, routeOwnerKey(httpRoute.Namespace, httpRoute.Name)); err != nil {
+			return ctrl.Result{}, err
+		}
 		if controllerutil.ContainsFinalizer(&httpRoute, finalizerName) {
-			if err := r.removeListeners(ctx, r.Client, routeOwnerKey(httpRoute.Namespace, httpRoute.Name)); err != nil {
-				return ctrl.Result{}, err
-			}
 			controllerutil.RemoveFinalizer(&httpRoute, finalizerName)
 			if err := r.Update(ctx, &httpRoute); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
-		return ctrl.Result{}, nil
-	}
-
-	if !r.routeReferencesManagedGateway(&httpRoute) {
-		// Route doesn't list our Gateway as a parent; nothing to do.
-		// Prevents creating phantom listeners for routes attached to a different Gateway.
 		return ctrl.Result{}, nil
 	}
 
@@ -222,19 +218,23 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 			continue
 		}
 		name := hostnameToListenerName(string(hostname))
-		inUseFor, taken := claimed[name]
-		if !taken {
-			taken, inUseFor = listenerNameTaken(&gateway, listenerByName[name], ownerKey, name, string(hostname))
+		var taken bool
+		var why string
+		if prev, ok := claimed[name]; ok {
+			if prev == string(hostname) {
+				continue
+			}
+			taken, why = true, "is already used by this route for "+prev
+		} else {
+			taken, why = listenerNameTaken(&gateway, listenerByName[name], ownerKey, name, string(hostname))
 		}
 		if !taken {
 			claimed[name] = string(hostname)
 			continue
 		}
-		if inUseFor != "" && inUseFor != string(hostname) {
-			log.Info("listener name already in use for another hostname", "hostname", hostname, "listener", name, "inUseFor", inUseFor)
-			r.Recorder.Eventf(httpRoute, nil, corev1.EventTypeWarning, "ListenerNameConflict", "Reject",
-				"hostname %s gets no listener: its listener name %s is already in use for %s", string(hostname), name, inUseFor)
-		}
+		log.Info("listener name not available", "hostname", hostname, "listener", name, "reason", why)
+		r.Recorder.Eventf(httpRoute, nil, corev1.EventTypeWarning, "ListenerNameConflict", "Reject",
+			"hostname %s gets no listener of its own: its listener name %s %s", string(hostname), name, why)
 	}
 	currentListeners := make(map[string]bool, len(claimed))
 	for name := range claimed {
@@ -389,23 +389,32 @@ func routeOwnerKey(namespace, name string) string {
 }
 
 // listenerNameTaken reports whether the listener name for hostname is unavailable to the
-// route ownerKey, and if so the hostname it is in use for, where the Gateway shows it.
+// route ownerKey, and if so why, for the route's event. The owning route is not named:
+// it may sit in a namespace the route's author cannot see.
 // A name another route owns stays with that route even while its listener is off the
 // Gateway, as a held one is: recreating it would fight the owner's removal on every
 // reconcile, and the owner would later keep this route's listener as its own. An unowned
 // listener is claimed only if it serves the same hostname. The route's own listener is
 // never taken; if it serves another hostname, Pass 1 drops it and Pass 2 recreates it.
-func listenerNameTaken(gw *gatewayv1.Gateway, l *gatewayv1.Listener, ownerKey, name, hostname string) (taken bool, inUseFor string) {
-	if l != nil {
-		inUseFor = "a listener without a hostname"
-		if l.Hostname != nil {
-			inUseFor = string(*l.Hostname)
-		}
+func listenerNameTaken(gw *gatewayv1.Gateway, l *gatewayv1.Listener, ownerKey, name, hostname string) (taken bool, why string) {
+	switch owner, owned := gw.Annotations[ownerAnnotationPrefix+name]; {
+	case owned && owner == ownerKey:
+		return false, ""
+	case owned:
+		why = "belongs to another route"
+	case l != nil && !servesHostname(l, hostname):
+		why = "is already in use"
+	default:
+		return false, ""
 	}
-	if owner, owned := gw.Annotations[ownerAnnotationPrefix+name]; owned {
-		return owner != ownerKey, inUseFor
+	switch {
+	case l == nil:
+	case l.Hostname == nil:
+		why += " for a listener without a hostname"
+	case string(*l.Hostname) != hostname:
+		why += " for " + string(*l.Hostname)
 	}
-	return l != nil && !servesHostname(l, hostname), inUseFor
+	return true, why
 }
 
 // servesHostname reports whether l is the listener for hostname.
