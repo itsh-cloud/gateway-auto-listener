@@ -140,6 +140,7 @@ func main() {
 		AllowedHostnamesAnnotation: allowedHostnamesAnnotation,
 		HoldAfter:                  holdAfter,
 		Resolver:                   net.DefaultResolver,
+		APIReader:                  mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "HTTPRoute")
 		os.Exit(1)

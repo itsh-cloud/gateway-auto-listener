@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1102,7 +1103,7 @@ func TestReconcile_TenantAnnotationCannotDeleteForeignListener(t *testing.T) {
 		},
 	}
 
-	r := newReconciler(gateway, attackerRoute, tenantNS)
+	r := newReconciler(gateway, attackerRoute, tenantNS, certRoute("default", "victim-route", "victim.example.com"))
 	ctx := context.Background()
 
 	_, err := r.Reconcile(ctx, ctrl.Request{
@@ -1725,5 +1726,74 @@ func TestReconcile_OwnListenerFollowsAHostnameSharingItsName(t *testing.T) {
 	}
 	if got := gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"]; got != "apps/web" {
 		t.Errorf("expected the route to keep its listener, owner is %q", got)
+	}
+}
+
+// A route whose finalizer was removed before it was deleted never ran removeListeners.
+func TestReconcile_ListenersOfARouteDeletedWithoutItsFinalizerAreReclaimed(t *testing.T) {
+	gateway := ownedListenerGateway("app.shop.org", "apps/gone")
+	gateway.Annotations[ownerAnnotationPrefix+"https-old-shop-org"] = "apps/gone"
+	gateway.Annotations[heldAnnotationPrefix+"https-old-shop-org"] = "uid/1"
+	r := newReconciler(gateway)
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "gone"}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if gw := getGateway(t, r); len(gw.Spec.Listeners) != 0 || len(gw.Annotations) != 0 {
+		t.Errorf("expected the vanished route's listener and annotations to be reclaimed, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}
+
+// The reconcile of any route reclaims names held by routes that are gone, so a route
+// whose hostname shares a name with a vanished route's gets its listener.
+func TestReconcile_AnyRouteReclaimsTheListenerOfAVanishedRoute(t *testing.T) {
+	web := certRoute("apps", "web", "app.shop.org")
+	web.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("app-shop.org", "other/gone"), web)
+
+	reconcileTwice(t, r, "apps", "web")
+
+	gw := getGateway(t, r)
+	if len(gw.Spec.Listeners) != 1 || listenerHostname(t, gw, "https-app-shop-org") != "app.shop.org" {
+		t.Errorf("expected the vanished route's listener to give way to the route's own, got %v", gw.Spec.Listeners)
+	}
+	if got := gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"]; got != "apps/web" {
+		t.Errorf("expected apps/web to own the listener name, owner is %q", got)
+	}
+}
+
+// laggingRouteCache answers NotFound for one route that exists, as a cache does before it
+// has seen the route.
+type laggingRouteCache struct {
+	client.Client
+	missing types.NamespacedName
+}
+
+func (c *laggingRouteCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*gatewayv1.HTTPRoute); ok && key == c.missing {
+		return apierrors.NewNotFound(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "httproutes"}, key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestReconcile_ListenerOfAnExistingRouteIsNeverReclaimed(t *testing.T) {
+	web := certRoute("apps", "web", "app.shop.org")
+	web.Finalizers = []string{finalizerName}
+	api := certRoute("apps", "api", "api.shop.org")
+	api.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("app.shop.org", "apps/web"), web, api)
+	webKey := types.NamespacedName{Namespace: "apps", Name: "web"}
+	r.APIReader = r.Client
+	r.Client = &laggingRouteCache{Client: r.Client, missing: webKey}
+
+	reconcileTwice(t, r, "apps", "api")
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: webKey}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	gw := getGateway(t, r)
+	if !hasListener(gw, "https-app-shop-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"] != "apps/web" {
+		t.Errorf("expected the existing route to keep its listener, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
 	}
 }

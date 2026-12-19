@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -57,6 +58,9 @@ type HTTPRouteReconciler struct {
 	// HoldAfter enables listener holds (see holdListeners); zero disables them.
 	HoldAfter time.Duration
 	Resolver  HostResolver
+	// APIReader bypasses the cache to confirm that a route owning a listener is gone
+	// before the listener is reclaimed. Nil uses Client.
+	APIReader client.Reader
 
 	clock   func() time.Time
 	dnsOnce sync.Once
@@ -135,7 +139,10 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	var httpRoute gatewayv1.HTTPRoute
 	if err := r.Get(ctx, req.NamespacedName, &httpRoute); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, r.reclaimVanishedRoute(ctx, req.NamespacedName)
+		}
+		return ctrl.Result{}, err
 	}
 
 	// Deletion and a removed cert annotation both end management, ahead of the ParentRefs
@@ -143,7 +150,7 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// finalizer would then block deletion forever. removeListeners checks ownership.
 	if !httpRoute.DeletionTimestamp.IsZero() || !r.hasCertAnnotation(&httpRoute) {
 		if controllerutil.ContainsFinalizer(&httpRoute, finalizerName) {
-			if err := r.removeListeners(ctx, &httpRoute); err != nil {
+			if err := r.removeListeners(ctx, r.Client, routeOwnerKey(httpRoute.Namespace, httpRoute.Name)); err != nil {
 				return ctrl.Result{}, err
 			}
 			controllerutil.RemoveFinalizer(&httpRoute, finalizerName)
@@ -190,12 +197,17 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 		return fmt.Errorf("failed to get gateway: %w", err)
 	}
 
+	ownerKey := routeOwnerKey(httpRoute.Namespace, httpRoute.Name)
+	// The lock makes a patch built from a stale read fail instead of writing the stale
+	// listener list back: spec.listeners is replaced whole, while annotation removals merge
+	// key by key, so a stale write restores a removed listener without its owner annotation.
+	gwPatch := client.MergeFromWithOptions(gateway.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	reclaimed := r.reclaimOrphanedListeners(ctx, &gateway, ownerKey)
+
 	listenerByName := make(map[string]*gatewayv1.Listener, len(gateway.Spec.Listeners))
 	for i := range gateway.Spec.Listeners {
 		listenerByName[string(gateway.Spec.Listeners[i].Name)] = &gateway.Spec.Listeners[i]
 	}
-
-	ownerKey := routeOwnerKey(httpRoute.Namespace, httpRoute.Name)
 
 	// claimed maps each listener name this route may use to the validated hostname behind
 	// it. Different hostnames can share a name (app.shop.org and app-shop.org), so a name
@@ -268,10 +280,6 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 		}
 	}
 
-	// The lock makes a patch built from a stale read fail instead of writing the stale
-	// listener list back: spec.listeners is replaced whole, while annotation removals merge
-	// key by key, so a stale write restores a removed listener without its owner annotation.
-	gwPatch := client.MergeFromWithOptions(gateway.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	held, holdsChanged, events := r.holdListeners(ctx, httpRoute, &gateway, claimed)
 	var newGWListeners []gatewayv1.Listener
 	var removed, added int
@@ -343,7 +351,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	// we previously owned but no longer desire.
 	annotationsChanged := updateOwnerAnnotations(&gateway, ownerKey, currentListeners, previousListeners)
 
-	if added > 0 || removed > 0 || annotationsChanged || holdsChanged {
+	if added > 0 || removed > 0 || annotationsChanged || holdsChanged || reclaimed {
 		gateway.Spec.Listeners = newGWListeners
 		if gateway.Labels == nil {
 			gateway.Labels = make(map[string]string)
@@ -473,11 +481,13 @@ func (r *HTTPRouteReconciler) routeReferencesManagedGateway(httpRoute *gatewayv1
 	return false
 }
 
-func (r *HTTPRouteReconciler) removeListeners(ctx context.Context, httpRoute *gatewayv1.HTTPRoute) error {
+// removeListeners removes the listeners ownerKey owns and their annotations, reading the
+// Gateway through reader.
+func (r *HTTPRouteReconciler) removeListeners(ctx context.Context, reader client.Reader, ownerKey string) error {
 	log := log.FromContext(ctx)
 
 	var gateway gatewayv1.Gateway
-	if err := r.Get(ctx, types.NamespacedName{
+	if err := reader.Get(ctx, types.NamespacedName{
 		Name:      r.GatewayName,
 		Namespace: r.GatewayNamespace,
 	}, &gateway); err != nil {
@@ -488,7 +498,6 @@ func (r *HTTPRouteReconciler) removeListeners(ctx context.Context, httpRoute *ga
 	// annotations, never from tenant-writable fields on the HTTPRoute. The route's
 	// Spec.Hostnames and the legacy managed-hostnames annotation are tenant-controllable
 	// and were the original cross-tenant deletion vector.
-	ownerKey := routeOwnerKey(httpRoute.Namespace, httpRoute.Name)
 	listenersToRemove := listenersOwnedBy(&gateway, ownerKey)
 	if len(listenersToRemove) == 0 {
 		return nil
@@ -530,6 +539,77 @@ func (r *HTTPRouteReconciler) removeListeners(ctx context.Context, httpRoute *ga
 	}
 
 	return nil
+}
+
+// reclaimVanishedRoute removes the listeners of a route that is gone without having
+// released them. The Gateway is read live for the removal: right after a route released its
+// listeners itself, the cache can still show them.
+func (r *HTTPRouteReconciler) reclaimVanishedRoute(ctx context.Context, route types.NamespacedName) error {
+	ownerKey := routeOwnerKey(route.Namespace, route.Name)
+	var gateway gatewayv1.Gateway
+	if err := r.Get(ctx, types.NamespacedName{Name: r.GatewayName, Namespace: r.GatewayNamespace}, &gateway); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if len(listenersOwnedBy(&gateway, ownerKey)) == 0 || !r.routeGone(ctx, ownerKey) {
+		return nil
+	}
+	log.FromContext(ctx).Info("reclaiming listeners of a route that no longer exists", "owner", ownerKey)
+	return r.removeListeners(ctx, r.apiReader(), ownerKey)
+}
+
+// routeGone reports whether the route ownerKey names no longer exists. The cache answers
+// for routes that exist; a NotFound there is confirmed by a live read, because reclaiming
+// a live route's listener would take its traffic.
+func (r *HTTPRouteReconciler) routeGone(ctx context.Context, ownerKey string) bool {
+	namespace, name, ok := strings.Cut(ownerKey, "/")
+	if !ok {
+		return false
+	}
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	if err := r.Get(ctx, key, &gatewayv1.HTTPRoute{}); !apierrors.IsNotFound(err) {
+		return false
+	}
+	return apierrors.IsNotFound(r.apiReader().Get(ctx, key, &gatewayv1.HTTPRoute{}))
+}
+
+func (r *HTTPRouteReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// reclaimOrphanedListeners drops from gw the listeners and the owner and held annotations
+// of every route other than skipOwner that no longer exists. Whoever may patch a route can
+// remove its finalizer, and a route deleted then never releases its listener, whose name
+// would stay taken for good. It reports whether gw changed.
+func (r *HTTPRouteReconciler) reclaimOrphanedListeners(ctx context.Context, gw *gatewayv1.Gateway, skipOwner string) bool {
+	log := log.FromContext(ctx)
+	gone := make(map[string]bool)
+	orphaned := make(map[string]bool)
+	for key, owner := range gw.Annotations {
+		name, ok := strings.CutPrefix(key, ownerAnnotationPrefix)
+		if !ok || owner == skipOwner {
+			continue
+		}
+		isGone, checked := gone[owner]
+		if !checked {
+			isGone = r.routeGone(ctx, owner)
+			gone[owner] = isGone
+		}
+		if isGone {
+			orphaned[name] = true
+		}
+	}
+	for name := range orphaned {
+		log.Info("reclaiming listener of a route that no longer exists", "listener", name, "owner", gw.Annotations[ownerAnnotationPrefix+name])
+		delete(gw.Annotations, ownerAnnotationPrefix+name)
+		delete(gw.Annotations, heldAnnotationPrefix+name)
+	}
+	gw.Spec.Listeners = slices.DeleteFunc(gw.Spec.Listeners, func(l gatewayv1.Listener) bool {
+		return orphaned[string(l.Name)]
+	})
+	return len(orphaned) > 0
 }
 
 func hostnameToListenerName(hostname string) string {

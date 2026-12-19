@@ -11,6 +11,11 @@
   that fails on every retry. The refused hostname gets a `ListenerNameConflict`
   event. A route that switches between two such hostnames has its listener
   recreated for the hostname it now lists.
+- A route deleted after its finalizer was removed left its listener and its
+  owner and held annotations on the Gateway, and the listener name stayed taken
+  for every other route. The controller now reclaims the listeners of a route
+  that no longer exists, confirmed by a read that bypasses its cache, when the
+  route's deletion is observed and on the reconcile of any other route.
 
 ## v0.4.0
 

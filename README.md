@@ -207,6 +207,8 @@ kubectl delete -f deploy/manifests.yaml
 
 **Finalizer stuck on HTTPRoute**: The controller must be running to process finalizer removal. If the controller is gone, manually remove the finalizer.
 
+**Route deleted without its finalizer**: The controller removes the listener and annotations of a route that no longer exists once it sees the deletion, or else on the next reconcile of any other route. A listener whose owner route still exists is never touched.
+
 ## License
 
 Apache 2.0 - see [LICENSE](LICENSE).
