@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1624,13 +1624,9 @@ func TestReconcile_StaleGatewayReadCannotRestoreRemovedListener(t *testing.T) {
 
 // hasEvent reports whether one of r's recorded events has reason, draining the recorder.
 func hasEvent(r *HTTPRouteReconciler, reason string) bool {
-	found := false
-	for _, e := range drainEvents(r.Recorder.(*fakeEventRecorder)) {
-		if strings.Contains(e, " "+reason+" ") {
-			found = true
-		}
-	}
-	return found
+	return slices.ContainsFunc(drainEvents(r.Recorder.(*fakeEventRecorder)), func(e string) bool {
+		return strings.Contains(e, " "+reason+" ")
+	})
 }
 
 func listenerHostname(t *testing.T, gw gatewayv1.Gateway, name string) string {
@@ -1736,9 +1732,7 @@ func TestReconcile_ListenersOfARouteDeletedWithoutItsFinalizerAreReclaimed(t *te
 	gateway.Annotations[heldAnnotationPrefix+"https-old-shop-org"] = "uid/1"
 	r := newReconciler(gateway)
 
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "gone"}}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	reconcileRoute(t, r, "apps", "gone")
 
 	if gw := getGateway(t, r); len(gw.Spec.Listeners) != 0 || len(gw.Annotations) != 0 {
 		t.Errorf("expected the vanished route's listener and annotations to be reclaimed, got listeners %v annotations %v", gw.Spec.Listeners, gw.Annotations)
@@ -1772,7 +1766,7 @@ type laggingRouteCache struct {
 
 func (c *laggingRouteCache) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if _, ok := obj.(*gatewayv1.HTTPRoute); ok && key == c.missing {
-		return apierrors.NewNotFound(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "httproutes"}, key.Name)
+		return apierrors.NewNotFound(gatewayv1.Resource("httproutes"), key.Name)
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
 }
@@ -1783,14 +1777,11 @@ func TestReconcile_ListenerOfAnExistingRouteIsNeverReclaimed(t *testing.T) {
 	api := certRoute("apps", "api", "api.shop.org")
 	api.Finalizers = []string{finalizerName}
 	r := newReconciler(ownedListenerGateway("app.shop.org", "apps/web"), web, api)
-	webKey := types.NamespacedName{Namespace: "apps", Name: "web"}
 	r.APIReader = r.Client
-	r.Client = &laggingRouteCache{Client: r.Client, missing: webKey}
+	r.Client = &laggingRouteCache{Client: r.Client, missing: types.NamespacedName{Namespace: "apps", Name: "web"}}
 
 	reconcileTwice(t, r, "apps", "api")
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: webKey}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	reconcileRoute(t, r, "apps", "web")
 
 	gw := getGateway(t, r)
 	if !hasListener(gw, "https-app-shop-org") || gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"] != "apps/web" {
