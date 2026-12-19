@@ -203,6 +203,8 @@ kubectl delete -f deploy/manifests.yaml
 
 **Listener missing for a hostname**: Look for a `gateway-auto-listener.itsh.dev/held.<listener>` annotation on the Gateway and a `ListenerHeld` event on the route (see [Listener Holds](#listener-holds)).
 
+**`ListenerNameConflict` event**: Listener names replace dots with dashes, so `app.shop.org` and `app-shop.org` share the name `https-app-shop-org`. Only one of them gets a listener: the hostname whose listener is already on the Gateway or whose route claimed the name first, or within one route the hostname listed first.
+
 **Finalizer stuck on HTTPRoute**: The controller must be running to process finalizer removal. If the controller is gone, manually remove the finalizer.
 
 ## License

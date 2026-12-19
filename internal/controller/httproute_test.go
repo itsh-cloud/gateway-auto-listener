@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1617,5 +1618,112 @@ func TestReconcile_StaleGatewayReadCannotRestoreRemovedListener(t *testing.T) {
 	r.Client = fresh
 	if gw := getGateway(t, r); hasListener(gw, "https-old-shop-org") {
 		t.Errorf("the stale read wrote the removed listener back: %v, annotations %v", gw.Spec.Listeners, gw.Annotations)
+	}
+}
+
+// hasEvent reports whether one of r's recorded events has reason, draining the recorder.
+func hasEvent(r *HTTPRouteReconciler, reason string) bool {
+	found := false
+	for _, e := range drainEvents(r.Recorder.(*fakeEventRecorder)) {
+		if strings.Contains(e, " "+reason+" ") {
+			found = true
+		}
+	}
+	return found
+}
+
+func listenerHostname(t *testing.T, gw gatewayv1.Gateway, name string) string {
+	t.Helper()
+	for _, l := range gw.Spec.Listeners {
+		if string(l.Name) == name && l.Hostname != nil {
+			return string(*l.Hostname)
+		}
+	}
+	t.Fatalf("no listener %s with a hostname, got %v", name, gw.Spec.Listeners)
+	return ""
+}
+
+// app-shop.org and app.shop.org share the listener name https-app-shop-org.
+func TestReconcile_LookalikeHostnameIsRefusedAnotherRoutesListener(t *testing.T) {
+	lookalike := certRoute("other", "shop", "app-shop.org")
+	lookalike.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("app.shop.org", "apps/web"), certRoute("apps", "web", "app.shop.org"), lookalike)
+
+	reconcileTwice(t, r, "other", "shop")
+
+	gw := getGateway(t, r)
+	if len(gw.Spec.Listeners) != 1 || listenerHostname(t, gw, "https-app-shop-org") != "app.shop.org" {
+		t.Errorf("expected the owner's listener to stay as it was, got %v", gw.Spec.Listeners)
+	}
+	if got := gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"]; got != "apps/web" {
+		t.Errorf("expected apps/web to keep the listener, owner is %q", got)
+	}
+	if !hasEvent(r, "ListenerNameConflict") {
+		t.Error("expected a ListenerNameConflict event on the refused route")
+	}
+}
+
+// An unowned listener, such as one created before owner annotations existed, goes only to
+// a route for the hostname it serves.
+func TestReconcile_LookalikeHostnameCannotClaimAnUnownedListener(t *testing.T) {
+	gateway := ownedListenerGateway("app.shop.org", "apps/web")
+	gateway.Annotations = nil
+	lookalike := certRoute("other", "shop", "app-shop.org")
+	lookalike.Finalizers = []string{finalizerName}
+	web := certRoute("apps", "web", "app.shop.org")
+	web.Finalizers = []string{finalizerName}
+	r := newReconciler(gateway, web, lookalike)
+
+	reconcileTwice(t, r, "other", "shop")
+	gw := getGateway(t, r)
+	if owner, owned := gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"]; owned {
+		t.Fatalf("the lookalike route claimed the listener for app.shop.org: owner %q", owner)
+	}
+	if !hasEvent(r, "ListenerNameConflict") {
+		t.Error("expected a ListenerNameConflict event on the refused route")
+	}
+
+	reconcileTwice(t, r, "apps", "web")
+	gw = getGateway(t, r)
+	if got := gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"]; got != "apps/web" {
+		t.Errorf("expected the route for app.shop.org to claim its listener, owner is %q", got)
+	}
+	if len(gw.Spec.Listeners) != 1 || listenerHostname(t, gw, "https-app-shop-org") != "app.shop.org" {
+		t.Errorf("expected the listener to stay as it was, got %v", gw.Spec.Listeners)
+	}
+}
+
+// Two listeners under one name make the Gateway refuse the patch on every retry.
+func TestReconcile_RouteHostnamesSharingAListenerNameGetOneListener(t *testing.T) {
+	route := certRoute("apps", "web", "app.shop.org")
+	route.Spec.Hostnames = append(route.Spec.Hostnames, "app-shop.org")
+	r := newReconciler(emptyGateway(), route)
+
+	reconcileTwice(t, r, "apps", "web")
+
+	gw := getGateway(t, r)
+	if len(gw.Spec.Listeners) != 1 || listenerHostname(t, gw, "https-app-shop-org") != "app.shop.org" {
+		t.Errorf("expected one listener for the first hostname, got %v", gw.Spec.Listeners)
+	}
+	if !hasEvent(r, "ListenerNameConflict") {
+		t.Error("expected a ListenerNameConflict event for the second hostname")
+	}
+}
+
+// A route that switches to a hostname sharing its listener's name must not keep serving
+// the hostname it dropped.
+func TestReconcile_OwnListenerFollowsAHostnameSharingItsName(t *testing.T) {
+	route := certRoute("apps", "web", "app-shop.org")
+	route.Finalizers = []string{finalizerName}
+	r := newReconciler(ownedListenerGateway("app.shop.org", "apps/web"), route)
+
+	reconcileTwice(t, r, "apps", "web")
+
+	gw := getGateway(t, r)
+	if len(gw.Spec.Listeners) != 1 || listenerHostname(t, gw, "https-app-shop-org") != "app-shop.org" {
+		t.Errorf("expected the listener to serve the route's new hostname, got %v", gw.Spec.Listeners)
+	}
+	if got := gw.Annotations[ownerAnnotationPrefix+"https-app-shop-org"]; got != "apps/web" {
+		t.Errorf("expected the route to keep its listener, owner is %q", got)
 	}
 }

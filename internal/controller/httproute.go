@@ -190,16 +190,18 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 		return fmt.Errorf("failed to get gateway: %w", err)
 	}
 
-	existingListeners := make(map[string]bool)
-	for _, l := range gateway.Spec.Listeners {
-		existingListeners[string(l.Name)] = true
+	listenerByName := make(map[string]*gatewayv1.Listener, len(gateway.Spec.Listeners))
+	for i := range gateway.Spec.Listeners {
+		listenerByName[string(gateway.Spec.Listeners[i].Name)] = &gateway.Spec.Listeners[i]
 	}
 
 	ownerKey := routeOwnerKey(httpRoute.Namespace, httpRoute.Name)
 
-	// Build set of currently-desired listener names (only validated hostnames).
-	currentListeners := make(map[string]bool)
-	claimed := make(map[string]string) // listener name -> the validated hostname behind it
+	// claimed maps each listener name this route may use to the validated hostname behind
+	// it. Different hostnames can share a name (app.shop.org and app-shop.org), so a name
+	// goes to the first of the route's hostnames, and only if no other route owns it and no
+	// listener for another hostname already carries it.
+	claimed := make(map[string]string)
 	for _, hostname := range httpRoute.Spec.Hostnames {
 		if err := r.validateHostname(ctx, string(hostname), httpRoute.Namespace); err != nil {
 			log.Error(err, "hostname validation failed", "hostname", hostname)
@@ -208,10 +210,23 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 			continue
 		}
 		name := hostnameToListenerName(string(hostname))
-		currentListeners[name] = true
-		if _, ok := claimed[name]; !ok {
-			claimed[name] = string(hostname)
+		inUseFor, taken := claimed[name]
+		if !taken {
+			taken, inUseFor = listenerNameTaken(&gateway, listenerByName[name], ownerKey, name, string(hostname))
 		}
+		if !taken {
+			claimed[name] = string(hostname)
+			continue
+		}
+		if inUseFor != "" && inUseFor != string(hostname) {
+			log.Info("listener name already in use for another hostname", "hostname", hostname, "listener", name, "inUseFor", inUseFor)
+			r.Recorder.Eventf(httpRoute, nil, corev1.EventTypeWarning, "ListenerNameConflict", "Reject",
+				"hostname %s gets no listener: its listener name %s is already in use for %s", string(hostname), name, inUseFor)
+		}
+	}
+	currentListeners := make(map[string]bool, len(claimed))
+	for name := range claimed {
+		currentListeners[name] = true
 	}
 
 	// previousListeners are ones the Gateway records as owned by THIS route via its annotations.
@@ -231,11 +246,6 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	//      for tenant-attacker namespace.
 	if len(previousListeners) == 0 {
 		if prev := httpRoute.Annotations[managedHostnamesAnnotation]; prev != "" {
-			listenerByName := make(map[string]*gatewayv1.Listener, len(gateway.Spec.Listeners))
-			for i := range gateway.Spec.Listeners {
-				l := &gateway.Spec.Listeners[i]
-				listenerByName[string(l.Name)] = l
-			}
 			for _, name := range strings.Split(prev, ",") {
 				name = strings.TrimSpace(name)
 				if name == "" {
@@ -266,38 +276,30 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 	var newGWListeners []gatewayv1.Listener
 	var removed, added int
 
-	// Pass 1: walk existing listeners. Drop those owned by this route that are no longer desired
-	// or are held. Listeners owned by other routes (or unowned) are preserved unchanged.
+	// Pass 1: walk existing listeners. Drop those owned by this route that are no longer desired,
+	// are held, or serve another hostname under the same name (the route switched between
+	// hostnames that share it; Pass 2 recreates the listener for the one it lists now).
+	// Listeners owned by other routes (or unowned) are preserved unchanged.
 	for _, l := range gateway.Spec.Listeners {
 		name := string(l.Name)
-		if previousListeners[name] && (!currentListeners[name] || held[name]) {
+		if previousListeners[name] && (!currentListeners[name] || held[name] || !servesHostname(&l, claimed[name])) {
 			log.Info("removing stale listener", "listener", name)
 			removed++
 			continue
 		}
 		newGWListeners = append(newGWListeners, l)
 	}
+	present := make(map[string]bool, len(newGWListeners))
+	for _, l := range newGWListeners {
+		present[string(l.Name)] = true
+	}
 
-	// Pass 2: add new listeners for desired hostnames not already present on the Gateway.
+	// Pass 2: add listeners for claimed names not present on the Gateway. A present unowned
+	// listener serves the claimed hostname, and Pass 3 claims it without modifying spec.
 	allowFrom := gatewayv1.NamespacesFromSelector
 	for _, hostname := range httpRoute.Spec.Hostnames {
-		if err := r.validateHostname(ctx, string(hostname), httpRoute.Namespace); err != nil {
-			continue // already logged above
-		}
 		listenerName := hostnameToListenerName(string(hostname))
-		if held[listenerName] {
-			continue
-		}
-		// A name another route owns stays with that route even while its listener is off the
-		// Gateway, as a held one is: recreating it here would fight the owner's removal on
-		// every reconcile, and the owner would later keep this route's listener as its own.
-		if owner, owned := gateway.Annotations[ownerAnnotationPrefix+listenerName]; owned && owner != ownerKey {
-			continue
-		}
-		if existingListeners[listenerName] {
-			// Listener exists. If owned by another route, leave it alone (cross-tenant safety).
-			// If owned by this route, currentListeners already kept it via Pass 1.
-			// If unowned (legacy), Pass 3 will claim ownership without modifying spec.
+		if claimed[listenerName] != string(hostname) || held[listenerName] || present[listenerName] {
 			continue
 		}
 
@@ -331,6 +333,7 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 			},
 		}
 		newGWListeners = append(newGWListeners, listener)
+		present[listenerName] = true
 		added++
 		log.Info("adding listener", "listener", listenerName, "hostname", hostname, "secret", secretName)
 	}
@@ -369,6 +372,31 @@ func (r *HTTPRouteReconciler) reconcileListeners(ctx context.Context, httpRoute 
 // routeOwnerKey returns the canonical "namespace/name" string used as ownership annotation value.
 func routeOwnerKey(namespace, name string) string {
 	return namespace + "/" + name
+}
+
+// listenerNameTaken reports whether the listener name for hostname is unavailable to the
+// route ownerKey, and if so the hostname it is in use for, where the Gateway shows it.
+// A name another route owns stays with that route even while its listener is off the
+// Gateway, as a held one is: recreating it would fight the owner's removal on every
+// reconcile, and the owner would later keep this route's listener as its own. An unowned
+// listener is claimed only if it serves the same hostname. The route's own listener is
+// never taken; if it serves another hostname, Pass 1 drops it and Pass 2 recreates it.
+func listenerNameTaken(gw *gatewayv1.Gateway, l *gatewayv1.Listener, ownerKey, name, hostname string) (taken bool, inUseFor string) {
+	if l != nil {
+		inUseFor = "a listener without a hostname"
+		if l.Hostname != nil {
+			inUseFor = string(*l.Hostname)
+		}
+	}
+	if owner, owned := gw.Annotations[ownerAnnotationPrefix+name]; owned {
+		return owner != ownerKey, inUseFor
+	}
+	return l != nil && !servesHostname(l, hostname), inUseFor
+}
+
+// servesHostname reports whether l is the listener for hostname.
+func servesHostname(l *gatewayv1.Listener, hostname string) bool {
+	return l.Hostname != nil && string(*l.Hostname) == hostname
 }
 
 // listenersOwnedBy returns the set of listener names whose owner annotation matches ownerKey.
