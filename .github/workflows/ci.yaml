@@ -143,7 +143,7 @@ jobs:
         run: |
           # The names below are expanded unquoted into the command line.
           for f in *; do
-            if ! printf '%s' "$f" | grep -Eqx '[0-9a-f]{64}'; then
+            if [[ ! $f =~ ^[0-9a-f]{64}$ ]]; then
               echo "::error::unexpected digest file name: $f" >&2
               exit 1
             fi
