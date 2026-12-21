@@ -16,6 +16,11 @@
   Upgrade, and check the Gateway for missing listeners without a hostname: the
   controller does not recreate them, so restore any from the Gateway manifest.
 
+### Changed
+
+- The container image build upgrades the Alpine base image's packages, so a
+  release includes fixes published after the base image was built.
+
 ### Fixed
 
 - Listener names replace dots with dashes, so different hostnames such as

@@ -8,7 +8,7 @@ ARG VERSION=dev
 RUN go build -buildmode=pie -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o gateway-auto-listener ./cmd/gateway-auto-listener
 
 FROM alpine:3
-# apk upgrade: the base image tag lags behind the fixes of the packages it ships.
+# The alpine:3 image can lag behind security fixes for the packages it ships.
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates
 WORKDIR /
 COPY --from=builder /app/gateway-auto-listener .
